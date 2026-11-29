@@ -1,0 +1,60 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://robbyant.com/schemas/lingbot-map2-mi210-runtime-v1.json",
+  "title": "LingBot-Map2 MI210 qualified runtime binding",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "status", "image", "runtime", "gpu", "source", "compile_cache", "attention_backend"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "status": {"const": "optional-experimental-qualified-candidate"},
+    "image": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reference", "digest"],
+      "properties": {
+        "reference": {"type": "string", "pattern": "@sha256:[0-9a-f]{64}$"},
+        "digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"}
+      }
+    },
+    "runtime": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["torch", "hip", "numpy", "vllm"],
+      "properties": {
+        "torch": {"const": "2.13.0+rocm10.0.0"},
+        "hip": {"const": "7.15.26333"},
+        "numpy": {"const": "2.2.6"},
+        "vllm": {"const": "0.34.0+rocm100"}
+      }
+    },
+    "gpu": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["count", "architecture"],
+      "properties": {"count": {"const": 1}, "architecture": {"const": "gfx90a"}}
+    },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["upstream_base_commit", "aggregate_algorithm", "aggregate_sha256"],
+      "properties": {
+        "upstream_base_commit": {"pattern": "^[0-9a-f]{40}$"},
+        "aggregate_algorithm": {"type": "string"},
+        "aggregate_sha256": {"pattern": "^[0-9a-f]{64}$"}
+      }
+    },
+    "compile_cache": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema", "files", "bytes", "aggregate_sha256"],
+      "properties": {
+        "schema": {"const": 2},
+        "files": {"const": 26851},
+        "bytes": {"const": 865823410},
+        "aggregate_sha256": {"const": "9f3d45e0bea95bedb00199855cff7cec4dec0ce163b3603cf950b135ece4b3b4"}
+      }
+    },
+    "attention_backend": {"const": "vllm"}
+  }
+}
