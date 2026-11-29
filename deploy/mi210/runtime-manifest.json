@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "status": "optional-experimental-qualified-candidate",
+  "image": {
+    "reference": "vllm/vllm-openai-rocm@sha256:3cb773d23f063afa86291ef75773cdd486154ddea94c213300f4ed7cc42b7af1",
+    "digest": "sha256:3cb773d23f063afa86291ef75773cdd486154ddea94c213300f4ed7cc42b7af1"
+  },
+  "runtime": {
+    "torch": "2.13.0+rocm10.0.0",
+    "hip": "7.15.26333",
+    "numpy": "2.2.6",
+    "vllm": "0.34.0+rocm100"
+  },
+  "gpu": {
+    "count": 1,
+    "architecture": "gfx90a"
+  },
+  "source": {
+    "upstream_base_commit": "603cbfb6ef8d18d35d900eea87df63a7adbfe1bc",
+    "aggregate_algorithm": "sha256 over sorted UTF-8 path\\0decimal-size\\0file-sha256\\n records",
+    "aggregate_sha256": "54ca42f76feb2f1c2f32146324b5e6120c475362747622041a24675184bc653d"
+  },
+  "compile_cache": {
+    "schema": 2,
+    "files": 26851,
+    "bytes": 865823410,
+    "aggregate_sha256": "9f3d45e0bea95bedb00199855cff7cec4dec0ce163b3603cf950b135ece4b3b4"
+  },
+  "attention_backend": "vllm"
+}

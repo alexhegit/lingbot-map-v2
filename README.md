@@ -470,7 +470,7 @@ Public resource links will be added here as they become available.
 | <a id="hugging-face"></a>Hugging Face | [Geometric Streaming Base Model](https://huggingface.co/collections/robbyant/lingbot-map-v2) | Geometric streaming base model checkpoint and configuration |
 | <a id="modelscope"></a>ModelScope | [Geometric Streaming Base Model](https://modelscope.cn/models/Robbyant/lingbot-map-v2) | Geometric streaming base model checkpoint mirror |
 | Demo Video | [Watch on Hugging Face](https://huggingface.co/datasets/robbyant/lingbot-map-v2-demo/blob/main/demo.mp4) | English streaming reconstruction demo |
-
+| MI210 ROCm deployment | [Optional qualified-candidate route](docs/deployment/mi210-rocm.md) | Explicit vLLM route; the stable 10 FPS gate was rejected |
 
 ---
 
