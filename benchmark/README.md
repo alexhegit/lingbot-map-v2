@@ -31,10 +31,10 @@ run the model, then evaluate. Only this paper's datasets and the native Map2
 
 First install a CUDA-enabled PyTorch >= 2.8 build compatible with your GPU and
 driver, following the [PyTorch installation guide](https://pytorch.org/get-started/locally/).
-Then install the benchmark dependencies from the repository root:
+Then install the CUDA/FlashInfer and benchmark dependencies from the repository root:
 
 ```bash
-pip install -e '.[benchmark]'
+pip install -e '.[cuda,benchmark]'
 cd benchmark
 ```
 
@@ -62,7 +62,8 @@ for the full RGB, calibration, poses and scanner references required here.
 - `configs/datasets/<dataset>.yaml`: set `raw_data_root`; dense settings also need
   `reference_root`. Optionally select `scenes` for a partial run.
 - `configs/methods/lingbot_map2.yaml`: set `_checkpoint` and, if needed, `_config`
-  for the matching pure causal checkpoint JSON. `_device` and `_compile` control
+  for the matching pure causal checkpoint JSON. `_device`, `_compile`, and
+  `_attention_backend` (`auto|flashinfer|aiter|vllm`) control
   execution. `_depth: false` enables pose-only accuracy runs; dense reconstruction
   requires `_depth: true`.
 - `configs/<dataset>.yaml`: lists `datasets`, `methods` and `workspace`. The

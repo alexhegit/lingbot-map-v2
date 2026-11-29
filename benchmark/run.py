@@ -10,6 +10,7 @@ if __package__ in (None, ""):
     __package__ = "benchmark"
 
 import argparse
+
 from .benchmark.core.storage import source_identity
 from .methods.lingbot_map2 import load_model, run_scene
 from .prepare import load_plan
@@ -23,6 +24,11 @@ def main():
     parser.add_argument("--output")
     parser.add_argument("--scene", action="append")
     parser.add_argument("--device")
+    parser.add_argument(
+        "--attention-backend",
+        choices=("auto", "flashinfer", "aiter", "vllm"),
+        default=None,
+    )
     parser.add_argument(
         "--compile", action=argparse.BooleanOptionalAction, default=None
     )
@@ -49,6 +55,7 @@ def main():
             or args.device is not None
             or args.compile is not None
             or args.depth is not None
+            or args.attention_backend is not None
         ):
             parser.error("do not mix --config with low-level input/runtime flags")
         from .benchmark.core.config import configured_stage
@@ -71,6 +78,7 @@ def main():
     args.compile = True if args.compile is None else args.compile
     args.depth = True if args.depth is None else args.depth
     args.device = args.device or "cuda:0"
+    args.attention_backend = args.attention_backend or "auto"
     if not all([args.plan, args.checkpoint, args.output]):
         parser.error("provide --config, or --plan --checkpoint --output")
     plan = load_plan(args.plan)
@@ -94,6 +102,7 @@ def main():
         depth=args.depth,
         device=args.device,
         compile=args.compile,
+        attention_backend=args.attention_backend,
     )
     code_id = source_identity()
     for row in rows:

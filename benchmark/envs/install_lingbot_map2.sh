@@ -49,6 +49,6 @@ version = tuple(map(int, torch.__version__.split("+")[0].split(".")[:2]))
 if version < (2, 8) or torch.version.cuda is None:
     raise SystemExit("Install CUDA-enabled PyTorch >= 2.8 first; see README.md.")
 '
-conda run -n lingbot-map2 python -m pip install -e "$repo_dir[benchmark]"
+conda run -n lingbot-map2 python -m pip install -e "$repo_dir[cuda,benchmark]"
 echo "Ready. Run: conda activate lingbot-map2"
 echo "Then configure dataset paths and your causal checkpoint in benchmark/configs/."
