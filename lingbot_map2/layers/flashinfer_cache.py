@@ -74,6 +74,8 @@ class PagedKVCache:
             raise ValueError("KV offload is not supported by the vllm backend")
         self.workspace = self.wrapper = self.attention_kernel = None
         self.vllm_attention = self.vllm_paged_attention = None
+        self.partition_workspace = self.partitioned_attention = None
+        self.partition_is_eligible = None
         self.last_attention_path = None
         self.key_cache = self.value_cache = None
         total_pages = self.patch_pages + self.special_pages
@@ -92,6 +94,37 @@ class PagedKVCache:
                 ) from error
             self.vllm_attention = chunked_prefill_paged_decode
             self.vllm_paged_attention = PagedAttention
+            from .rocm_partitioned_attention import (
+                CTX_PARTITION,
+                SCALAR_LOOKUP_MIN_CONTEXT,
+                PartitionedAttentionWorkspace,
+                is_eligible,
+                partitioned_attention,
+                supports_cache_configuration,
+            )
+
+            if supports_cache_configuration(
+                heads=heads,
+                dim=dim,
+                patches=patches,
+                special=special,
+                scale=scale,
+                window=window,
+                capacity=capacity,
+                device=self.device,
+            ):
+                self.partition_context = CTX_PARTITION
+                self.partition_scalar_min_context = SCALAR_LOOKUP_MIN_CONTEXT
+
+                # The qualified configuration has a fixed 46,011-token bound.
+                max_context = (
+                    (scale + window - 1) * patches + (capacity - 1) * special
+                )
+                self.partition_workspace = PartitionedAttentionWorkspace(
+                    max_context, self.device
+                )
+                self.partitioned_attention = partitioned_attention
+                self.partition_is_eligible = is_eligible
             self.pool = [
                 torch.empty(
                     (2, total_pages, patches * heads * dim),
@@ -150,6 +183,57 @@ class PagedKVCache:
                     self.workspace, kv_layout="NHD", backend="fa2"
                 )
 
+    def warmup_partitioned_attention(self):
+        """Compile both qualified long-context specializations before streaming."""
+        if (
+            self.partition_workspace is None
+            or self.partition_workspace.max_context < self.partition_scalar_min_context
+        ):
+            return False
+        q = torch.empty(
+            (self.patches + self.special, self.heads, self.dim),
+            dtype=self.dtype,
+            device=self.device,
+        )
+        k = torch.empty_like(q)
+        v = torch.empty_like(q)
+        table = torch.zeros(
+            math.ceil(self.partition_workspace.max_context / self.patches),
+            dtype=torch.int32,
+            device=self.device,
+        )
+        if not self.partition_is_eligible(
+            q,
+            k,
+            v,
+            self.key_cache[0],
+            self.value_cache[0],
+            table,
+            self.partition_workspace,
+        ):
+            return False
+        full_prefix = 9 * self.partition_context
+        max_tail_tiles = math.ceil(
+            (self.partition_workspace.max_context - full_prefix) / 64
+        )
+        contexts = [full_prefix, self.partition_scalar_min_context - 1]
+        contexts.extend(
+            max(self.partition_scalar_min_context, full_prefix + (tile - 1) * 64 + 1)
+            for tile in range(1, max_tail_tiles + 1)
+        )
+        for context in contexts:
+            self.partitioned_attention(
+                q,
+                k,
+                v,
+                self.key_cache[0],
+                self.value_cache[0],
+                table,
+                context,
+                self.partition_workspace,
+            )
+        return True
+
     def begin(self):
         if self.pending is not None:
             raise RuntimeError("nested append")
@@ -181,6 +265,11 @@ class PagedKVCache:
             # them before materializing the GPU table. Re-validating with
             # Tensor.item() in every one of the 24 layer calls would force two
             # host/device synchronizations per layer.
+            if (
+                self.partition_workspace is not None
+                and prefix_length > self.partition_workspace.max_context
+            ):
+                raise ValueError("prefix length exceeds workspace maximum")
             required_pages = math.ceil(prefix_length / self.patches)
             if len(prefix_pages) < required_pages:
                 raise ValueError("block table is shorter than the logical prefix")
@@ -273,6 +362,28 @@ class PagedKVCache:
             return self.wrapper.run(q, pool)
         if self.attention_backend == "vllm":
             key, value = self.pending["kv"][layer]
+            block_table = self.pending["prefix_page_ids"]
+            if self.partition_is_eligible is not None and self.partition_is_eligible(
+                q,
+                key,
+                value,
+                self.key_cache[layer],
+                self.value_cache[layer],
+                block_table,
+                self.partition_workspace,
+            ):
+                self.last_attention_path = "vllm-partitioned"
+                return self.partitioned_attention(
+                    q,
+                    key,
+                    value,
+                    self.key_cache[layer],
+                    self.value_cache[layer],
+                    block_table,
+                    self.pending["prefix_length"],
+                    self.partition_workspace,
+                    validate_metadata=False,
+                )
             self.last_attention_path = "vllm-fallback"
             output = torch.empty_like(q)
             total = self.pending["prefix_length"] + q.shape[0]
