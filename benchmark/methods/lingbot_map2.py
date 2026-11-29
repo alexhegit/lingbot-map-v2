@@ -2,9 +2,8 @@
 
 """Pure Online inference adapter for the native LingBot-Map 2.0 model."""
 
-from pathlib import Path
-import importlib.metadata
 import time
+from pathlib import Path
 
 import numpy as np
 
@@ -133,11 +132,19 @@ def run_scene(model, row, protocol, output, plan_id, code_id):
 
 
 def load_model(
-    plan, checkpoint, *, config=None, depth=True, device="cuda:0", compile=True
+    plan,
+    checkpoint,
+    *,
+    config=None,
+    depth=True,
+    device="cuda:0",
+    compile=True,
+    attention_backend="auto",
 ):
     """Load the causal model with the frozen plan geometry and capacity."""
-    from lingbot_map2 import load_model as load_stream_model
     import torch
+
+    from lingbot_map2 import load_model as load_stream_model
 
     torch.manual_seed(42)
     torch.backends.cuda.matmul.allow_tf32 = False
@@ -154,11 +161,8 @@ def load_model(
         height=height,
         compile=compile,
         max_frames=capacity,
+        attention_backend=attention_backend,
     )
-    model.metadata["versions"] = {
-        name: importlib.metadata.version(name)
-        for name in ("torch", "numpy", "flashinfer-python")
-    }
     model.metadata["matmul_tf32"] = torch.backends.cuda.matmul.allow_tf32
     model.metadata["cudnn_tf32"] = torch.backends.cudnn.allow_tf32
     return model

@@ -3,15 +3,15 @@
 """Shared configuration and stage dispatch for the three benchmark entrypoints."""
 
 import json
-from pathlib import Path
 import subprocess
 import sys
+from pathlib import Path
 from uuid import uuid4
 
-from .storage import read_json, sha256, write_json
 from ...datasets.adapters import inspect_dataset, prepare_native
-from ...prepare import load_plan, prepare
 from ...datasets.protocols import PROTOCOLS, get_protocol
+from ...prepare import load_plan, prepare
+from .storage import read_json, sha256, write_json
 
 
 def read_configs(path):
@@ -65,6 +65,7 @@ def read_configs(path):
         "_device",
         "_compile",
         "_depth",
+        "_attention_backend",
     }
     if (
         set(method) - allowed_method
@@ -78,6 +79,16 @@ def read_configs(path):
     depth = method.get("_depth", True)
     if type(depth) is not bool:
         raise ValueError("_depth must be a YAML Boolean")
+    attention_backend = method.get("_attention_backend", "auto")
+    if type(attention_backend) is not str or attention_backend not in {
+        "auto",
+        "flashinfer",
+        "aiter",
+        "vllm",
+    }:
+        raise ValueError(
+            "_attention_backend must be auto, flashinfer, aiter or vllm"
+        )
     checkpoint = (
         resolve(method_path, method["_checkpoint"])
         if method.get("_checkpoint")
@@ -133,6 +144,7 @@ def read_configs(path):
                 device=method.get("_device", "cuda:0"),
                 compile=compile_model,
                 depth=depth,
+                attention_backend=attention_backend,
                 input_scope=protocol["input_scope"],
             )
         )
@@ -161,6 +173,17 @@ def data_arguments(config):
     )
 
 
+def verify_runtime_identity(actual, expected):
+    """Fail closed when a receipt belongs to another attention runtime."""
+    fields = (
+        "attention_backend_requested",
+        "attention_backend_resolved",
+        "versions",
+    )
+    if any(actual.get(field) != expected.get(field) for field in fields):
+        raise ValueError("attention backend/runtime differs; choose a new workspace")
+
+
 def prepare_stage(config, *, resume=False):
     root = Path(config["workspace"])
     receipt = root / "PREPARED.json"
@@ -184,6 +207,7 @@ def prepare_stage(config, *, resume=False):
             config["protocol"], config["raw_data_root"], **data_arguments(config)
         )
         import numpy as np
+
         from ...methods.lingbot_map2 import frames
 
         for (raw, poses), frozen in zip(rows, plan["scenes"], strict=True):
@@ -255,18 +279,28 @@ def run_stage(config, *, resume=False, retry_failed=False):
             "Set checkpoint to the released pure causal weights; data preparation does not require weights"
         )
     from lingbot_map2.utils.checkpoint import resolve_checkpoint
-    from .storage import source_identity
+
     from ...evaluate import verify_predictions
+    from .storage import source_identity
 
     _, spec, _ = resolve_checkpoint(checkpoint, config["checkpoint_config"])
     expected_compile = (
         "reduce-overhead; lazy shape-dependent capture" if config["compile"] else False
     )
     code_id = source_identity()
-    from importlib.metadata import version
     import torch
 
-    versions = {name: version(name) for name in ("torch", "numpy", "flashinfer-python")}
+    from lingbot_map2.models.gcr_stream import (
+        _preflight_attention_backend,
+        runtime_package_versions,
+    )
+
+    resolved_backend = _preflight_attention_backend(config["attention_backend"])
+    runtime_identity = {
+        "attention_backend_requested": config["attention_backend"],
+        "attention_backend_resolved": resolved_backend,
+        "versions": runtime_package_versions(resolved_backend),
+    }
     capacity = max(sum(row["persistent"]) + 1 for row in plan["scenes"])
     pending, failed = [], []
     predictions = Path(config["workspace"]) / "predictions"
@@ -302,6 +336,7 @@ def run_stage(config, *, resume=False, retry_failed=False):
             ):
                 raise ValueError(f"{row['name']}: attempt belongs to another plan")
         metadata = receipt["model"]
+        verify_runtime_identity(metadata, runtime_identity)
         if (
             receipt["source_sha256"] != code_id
             or metadata["checkpoint_sha256"] != spec.sha256
@@ -309,7 +344,6 @@ def run_stage(config, *, resume=False, retry_failed=False):
             or metadata["compile"] != expected_compile
             or metadata["depth_enabled"] != config["depth"]
             or metadata["temporal_capacity"] != capacity
-            or metadata.get("versions") != versions
             or metadata.get("matmul_tf32") is not False
             or metadata.get("cudnn_tf32") != torch.backends.cudnn.allow_tf32
         ):
@@ -352,6 +386,8 @@ def run_stage(config, *, resume=False, retry_failed=False):
         config["device"],
         "--compile" if config["compile"] else "--no-compile",
         "--depth" if config["depth"] else "--no-depth",
+        "--attention-backend",
+        config["attention_backend"],
     ]
     if config["checkpoint_config"]:
         command += ["--checkpoint-config", config["checkpoint_config"]]
