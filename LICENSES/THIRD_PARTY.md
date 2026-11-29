@@ -17,6 +17,14 @@ include adaptations of the following public projects:
 Local adaptations provide online inference, checkpoint-compatible model assembly
 and paged attention. Original copyright notices are retained in the source files.
 
+The optional MI210 partitioned paged-attention path in
+`lingbot_map2/layers/rocm_partitioned_attention.py` is adapted from
+[vLLM](https://github.com/vllm-project/vllm) chunked-prefill/paged-attention code
+and [LightLLM](https://github.com/ModelTC/lightllm) context-attention kernels.
+Both upstream projects distribute this code under Apache-2.0; SPDX and upstream
+copyright attribution are retained in that source file, and the included
+[Apache-2.0 license](Apache-2.0.txt) applies to the adaptation.
+
 Third-party files retain their upstream notices and license texts:
 
 - CC BY-NC 4.0: root [LICENSE.txt](../LICENSE.txt).

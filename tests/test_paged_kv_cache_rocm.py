@@ -1,8 +1,10 @@
 import importlib.util
+from types import SimpleNamespace
 
 import pytest
 import torch
 
+from lingbot_map2.aggregator.stream import Stream
 from lingbot_map2.layers.flashinfer_cache import PagedKVCache
 
 requires_rocm = pytest.mark.skipif(
@@ -24,6 +26,21 @@ requires_vllm = pytest.mark.skipif(
 requires_flashinfer = pytest.mark.skipif(
     importlib.util.find_spec("flashinfer") is None,
     reason="requires FlashInfer",
+)
+
+
+def _has_qualified_gfx90a():
+    if not torch.cuda.is_available() or torch.version.hip is None:
+        return False
+    properties = torch.cuda.get_device_properties(torch.cuda.current_device())
+    architecture = getattr(
+        properties, "gcnArchName", getattr(properties, "gcn_arch_name", "")
+    )
+    return isinstance(architecture, str) and architecture.split(":", 1)[0] == "gfx90a"
+
+
+requires_gfx90a = pytest.mark.skipif(
+    not _has_qualified_gfx90a(), reason="requires a physical gfx90a ROCm GPU"
 )
 
 
@@ -132,6 +149,36 @@ def test_run_requires_active_append_transaction():
         cache.run(0, query)
 
 
+def test_explicit_vllm_cache_warms_partition_kernels_when_compile_is_false(
+    monkeypatch,
+):
+    calls = []
+
+    class FakeCache:
+        def __init__(self, **kwargs):
+            calls.append(("constructed", kwargs))
+            self.attention_backend = kwargs["attention_backend"]
+
+        def warmup_partitioned_attention(self):
+            calls.append(("warmed", None))
+
+    monkeypatch.setattr("lingbot_map2.aggregator.stream.PagedKVCache", FakeCache)
+    stream = Stream.__new__(Stream)
+    stream._offload_kv = False
+    stream.model = SimpleNamespace(
+        _compiled=None,
+        attention_backend="vllm",
+        config=SimpleNamespace(scale_frames=8, sliding_window=64, max_frames=1024),
+    )
+    key = torch.empty(1, 3, 8, 9, 4, dtype=torch.bfloat16)
+
+    pool = stream._create_paged_cache([(key, key)], patches=9, device="cpu")
+
+    assert pool.attention_backend == "vllm"
+    assert [item[0] for item in calls] == ["constructed", "warmed"]
+    assert calls[0][1]["patches"] == 4
+
+
 def _assert_backend_matches_cache_logical_order(attention_backend):
     patches, special, heads, dim = 576, 5, 16, 64
     cache = PagedKVCache(
@@ -178,6 +225,68 @@ def test_aiter_backend_matches_cache_logical_order():
 @requires_vllm
 def test_vllm_backend_matches_cache_logical_order():
     _assert_backend_matches_cache_logical_order("vllm")
+
+
+@requires_rocm
+@requires_vllm
+@requires_gfx90a
+def test_explicit_rocm_vllm_exact_shape_selects_partitioned_and_reuses_workspace():
+    cache = PagedKVCache(
+        layers=1,
+        heads=16,
+        dim=64,
+        patches=576,
+        special=5,
+        scale=8,
+        window=64,
+        capacity=1024,
+        device="cuda",
+        attention_backend="vllm",
+    )
+    assert cache.partition_workspace.max_context == 46011
+    pointers = cache.partition_workspace.data_ptrs
+    key, value, query = _frame(1, 581, 16, 64)
+    cache.begin()
+    cache.write(0, key, value)
+    first = cache.run(0, query)
+    second = cache.run(0, query)
+    assert cache.last_attention_path == "vllm-partitioned"
+    assert cache.partition_workspace.data_ptrs == pointers
+    assert first.data_ptr() == second.data_ptr()
+    assert torch.isfinite(second).all()
+
+
+@requires_rocm
+@requires_vllm
+@requires_gfx90a
+def test_partitioned_compile_warmup_covers_nine_and_ten_part_specializations():
+    cache = PagedKVCache(
+        layers=1,
+        heads=16,
+        dim=64,
+        patches=576,
+        special=5,
+        scale=8,
+        window=64,
+        capacity=1024,
+        device="cuda",
+        attention_backend="vllm",
+    )
+    contexts = []
+
+    def record(_q, _k, _v, _kc, _vc, _table, context, _workspace):
+        contexts.append(context)
+
+    cache.partitioned_attention = record
+    assert cache.warmup_partitioned_attention()
+    tail_tiles = {
+        (context - 9 * cache.partition_context + 63) // 64
+        for context in contexts
+        if context >= cache.partition_scalar_min_context
+    }
+    assert contexts[:2] == [41472, 41476]
+    assert tail_tiles == set(range(1, 72))
+    assert max(contexts) <= cache.partition_workspace.max_context
 
 
 @requires_rocm

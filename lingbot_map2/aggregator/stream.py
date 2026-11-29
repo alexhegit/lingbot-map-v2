@@ -55,6 +55,11 @@ class Stream:
         if self.model._native.training:
             raise RuntimeError("model must remain in eval mode")
 
+    @staticmethod
+    def _warmup_paged_cache(pool):
+        if pool.attention_backend == "vllm":
+            pool.warmup_partitioned_attention()
+
     def _create_paged_cache(self, prefix_kv, patches, device):
         key = prefix_kv[0][0]
         pool = PagedKVCache(
@@ -69,6 +74,7 @@ class Stream:
             offload_kv=self._offload_kv,
             attention_backend=self.model.attention_backend,
         )
+        self._warmup_paged_cache(pool)
         return pool
 
     @torch.inference_mode()
