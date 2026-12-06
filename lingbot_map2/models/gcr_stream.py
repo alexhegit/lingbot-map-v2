@@ -15,12 +15,16 @@ from ..utils.checkpoint import resolve_checkpoint
 from ..utils.compilation import _cached_depth_position, _cached_encoder_rope
 from ..utils.load_fn import cover_resize, load_images
 
-_ATTENTION_BACKENDS = frozenset({"auto", "flashinfer", "aiter", "vllm"})
+_ATTENTION_BACKENDS = frozenset(
+    {"auto", "flashinfer", "aiter", "vllm", "triton", "reference"}
+)
 
 
 def _validate_attention_backend(attention_backend):
     if attention_backend not in _ATTENTION_BACKENDS:
-        raise ValueError("attention_backend must be auto, flashinfer, aiter or vllm")
+        raise ValueError(
+            f"attention_backend must be one of {sorted(_ATTENTION_BACKENDS)}"
+        )
 
 
 def _preflight_attention_backend(attention_backend):
@@ -45,7 +49,10 @@ def _preflight_attention_backend(attention_backend):
                 "vllm requires the ROCm vLLM package; install a ROCm-compatible "
                 "vLLM build before loading the model"
             )
-    elif importlib.util.find_spec("flashinfer") is None:
+    elif resolved == "triton":
+        if not rocm or importlib.util.find_spec("triton") is None:
+            raise RuntimeError("the triton backend requires ROCm PyTorch and Triton")
+    elif resolved == "flashinfer" and importlib.util.find_spec("flashinfer") is None:
         raise RuntimeError(
             "flashinfer requires FlashInfer; install `flashinfer-python` before "
             "loading the model"
@@ -55,14 +62,16 @@ def _preflight_attention_backend(attention_backend):
 
 def runtime_package_versions(resolved_backend):
     """Return only packages applicable to the resolved attention runtime."""
-    package = {
-        "flashinfer": "flashinfer-python",
-        "aiter": "kernels",
-        "vllm": "vllm",
-    }[resolved_backend]
-    return {
-        name: importlib.metadata.version(name) for name in ("torch", "numpy", package)
-    }
+    versions = {name: importlib.metadata.version(name) for name in ("torch", "numpy")}
+    packages = {"flashinfer": "flashinfer-python", "aiter": "kernels", "vllm": "vllm"}
+    if resolved_backend in packages:
+        package = packages[resolved_backend]
+        versions[package] = importlib.metadata.version(package)
+    elif resolved_backend == "triton":
+        import triton
+
+        versions["triton"] = triton.__version__
+    return versions
 
 
 class GCRStream:
@@ -96,6 +105,7 @@ class GCRStream:
             raise ValueError("width and height must be positive multiples of 16")
         self._stream = None
         self._compiled = None
+        self._compile_mode = None
 
     @property
     def device(self):
@@ -152,7 +162,7 @@ class GCRStream:
             raise ValueError("output_device must be cpu or the model device")
         return target
 
-    def compile(self):
+    def compile(self, *, mode="reduce-overhead"):
         """Compile pure streaming compute; page transactions remain explicit."""
         if self._stream is not None:
             raise RuntimeError("close the active stream before enabling compilation")
@@ -165,7 +175,7 @@ class GCRStream:
 
         agg = self._native.aggregator
         for block in [*agg.frame_blocks, *agg.patch_embed.blocks]:
-            block.forward = torch.compile(block.forward, mode="reduce-overhead")
+            block.forward = torch.compile(block.forward, mode=mode)
         for block in self._native.camera_head.trunk:
             block._compiled_forward = torch.compile(
                 block._forward_tensor,
@@ -185,28 +195,52 @@ class GCRStream:
             )
         self._compiled = [
             (
-                torch.compile(partial(prepare_global, block), mode="reduce-overhead"),
-                torch.compile(partial(finish_global, block), mode="reduce-overhead"),
+                torch.compile(partial(prepare_global, block), mode=mode),
+                torch.compile(partial(finish_global, block), mode=mode),
             )
             for block in agg.global_blocks
         ]
-        self.metadata["compile"] = "reduce-overhead; lazy shape-dependent capture"
+        self._compile_mode = mode
+        self.metadata["compile"] = (
+            "reduce-overhead; lazy shape-dependent capture"
+            if mode == "reduce-overhead"
+            else f"{mode}; lazy shape-dependent compilation"
+        )
         return self
 
     def create_stream(
-        self, *, output_device="cpu", offload_kv=False, depth_chunk_size=None
+        self,
+        *,
+        output_device="cpu",
+        offload_kv=False,
+        depth_chunk_size=None,
+        hip_graph=False,
     ):
         from ..aggregator.stream import Stream
 
         if self._stream is not None:
             raise RuntimeError("close the active stream before creating another")
+        if hip_graph and (
+            self.attention_backend != "triton"
+            or self._compile_mode not in (None, "default", "max-autotune-no-cudagraphs")
+            or offload_kv
+        ):
+            raise ValueError(
+                "HIP graph replay requires Triton without KV offload or "
+                "Inductor-managed graphs"
+            )
         stream = Stream(
             self,
             output_device=output_device,
+            hip_graph=hip_graph,
             offload_kv=offload_kv,
             depth_chunk_size=depth_chunk_size,
         )
         self._stream = stream
+        if hip_graph:
+            self.metadata["hip_graph_active"] = False
+        else:
+            self.metadata.pop("hip_graph_active", None)
         return stream
 
     def warmup(self, frames, *, output_device="cpu", depth_chunk_size=None):

@@ -4,6 +4,8 @@
 
 import argparse
 import json
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 
 import numpy as np
@@ -11,13 +13,27 @@ import torch
 
 from ..models import load_model
 from .checkpoint import CheckpointConfig, checkpoint_paths
-from .load_fn import image_paths, uniform_keyframe_ids
+from .load_fn import image_paths, load_images, uniform_keyframe_ids
 
 
 def write_manifest(path, metadata):
     temporary = path.with_suffix(".tmp")
     temporary.write_text(json.dumps(metadata, indent=2, allow_nan=False) + "\n")
     temporary.replace(path)
+
+
+def _prefetch_images(paths, decoder, width, height):
+    """Keep one ordered decode in flight while the current frame is processed."""
+    paths = iter(paths)
+    first = next(paths, None)
+    if first is None:
+        return
+    pending = decoder.submit(load_images, [first], width, height)
+    for path in paths:
+        image = pending.result()
+        pending = decoder.submit(load_images, [path], width, height)
+        yield image
+    yield pending.result()
 
 
 def main(argv=None):
@@ -33,7 +49,7 @@ def main(argv=None):
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument(
         "--attention-backend",
-        choices=("auto", "flashinfer", "aiter", "vllm"),
+        choices=("auto", "flashinfer", "aiter", "vllm", "triton", "reference"),
         default="auto",
         help="paged online attention backend (auto: AITER on ROCm, FlashInfer on CUDA)",
     )
@@ -53,7 +69,24 @@ def main(argv=None):
     parser.add_argument(
         "--compile", action=argparse.BooleanOptionalAction, default=True
     )
+    parser.add_argument(
+        "--hip-graph",
+        action="store_true",
+        help="capture the Triton aggregation path for the MI300X streaming geometry",
+    )
+    parser.add_argument(
+        "--backbone-bf16",
+        action="store_true",
+        help="store the autocast backbone Linear and Conv2d weights in BF16",
+    )
+    parser.add_argument(
+        "--prefetch-images",
+        action="store_true",
+        help="decode the next image on one worker while the GPU processes the current frame",
+    )
     args = parser.parse_args(argv)
+    if args.hip_graph and args.attention_backend != "triton":
+        parser.error("--hip-graph requires --attention-backend triton")
     output = Path(args.output)
     if output.exists():
         raise FileExistsError(f"choose a new output directory: {output}")
@@ -81,10 +114,13 @@ def main(argv=None):
         depth=args.depth,
         width=args.width,
         height=args.height,
-        compile=args.compile,
+        compile=args.compile and args.attention_backend != "triton",
         max_frames=args.max_frames,
         attention_backend=args.attention_backend,
+        **({"backbone_bf16": True} if args.backbone_bf16 else {}),
     )
+    if args.compile and args.attention_backend == "triton":
+        model.compile(mode="default")
     output.mkdir(parents=True, exist_ok=False)
     metadata = dict(
         model.metadata,
@@ -101,16 +137,27 @@ def main(argv=None):
         scene_scale="arbitrary",
         completed_outputs=[],
     )
+    if args.hip_graph:
+        metadata["hip_graph_requested"] = True
+    if args.prefetch_images:
+        metadata["image_prefetch"] = True
     manifest = output / "manifest.json"
     write_manifest(manifest, metadata)
     try:
         if args.compile and len(paths) > model.config.scale_frames:
             model.warmup(paths[: min(model.config.scale_frames + 2, capacity)])
             metadata["warmup"] = model.metadata["last_warmup"]
-        with model.create_stream() as stream:
+        stream_options = {"hip_graph": True} if args.hip_graph else {}
+        executor = ThreadPoolExecutor(1) if args.prefetch_images else nullcontext()
+        with executor as decoder, model.create_stream(**stream_options) as stream:
             written = 0
-            for raw_id, path in enumerate(paths):
-                prediction = stream.online(path, persistent=raw_id in persistent)
+            arrivals = (
+                _prefetch_images(paths, decoder, model.width, model.height)
+                if decoder is not None
+                else paths
+            )
+            for raw_id, image in enumerate(arrivals):
+                prediction = stream.online(image, persistent=raw_id in persistent)
                 if prediction is None:
                     continue
                 count = len(prediction["poses_c2w"])
@@ -134,6 +181,11 @@ def main(argv=None):
         metadata.update(status="failed", error=f"{type(error).__name__}: {error}")
         write_manifest(manifest, metadata)
         raise
+    metadata["attention_backend_resolved"] = model.metadata[
+        "attention_backend_resolved"
+    ]
+    if args.hip_graph:
+        metadata["hip_graph_active"] = model.metadata.get("hip_graph_active", False)
     metadata["status"] = "complete"
     write_manifest(manifest, metadata)
 

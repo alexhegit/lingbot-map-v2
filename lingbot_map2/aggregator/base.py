@@ -44,7 +44,7 @@ class Aggregator(nn.Module):
                 name, torch.tensor(value).view(1, 1, 3, 1, 1), persistent=False
             )
 
-    def embed(self, images, start):
+    def embed(self, images, start, *, temporal=None):
         _, frames, _, height, width = images.shape
         pixels = ((images - self._resnet_mean) / self._resnet_std).view(
             frames, 3, height, width
@@ -76,16 +76,17 @@ class Aggregator(nn.Module):
             ),
             dim=1,
         )
-        rope = self.rope3d(
-            frames,
-            height // 16,
-            width // 16,
-            5,
-            device=images.device,
-            f_start=start,
-            f_end=start + frames,
-        )
-        return tokens, positions, rope
+        if temporal is None:
+            temporal = self.rope3d(
+                frames,
+                height // 16,
+                width // 16,
+                5,
+                device=images.device,
+                f_start=start,
+                f_end=start + frames,
+            )
+        return tokens, positions, temporal
 
 
 def join_images(images):

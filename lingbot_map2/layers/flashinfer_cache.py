@@ -65,10 +65,25 @@ class PagedKVCache:
             attention_backend = (
                 "aiter" if torch.version.hip is not None else "flashinfer"
             )
-        if attention_backend not in {"aiter", "flashinfer", "vllm"}:
-            raise ValueError(
-                "attention_backend must be auto, aiter, flashinfer or vllm"
-            )
+        if attention_backend not in {
+            "aiter",
+            "flashinfer",
+            "vllm",
+            "reference",
+            "triton",
+        }:
+            raise ValueError("invalid paged attention backend")
+        if attention_backend == "triton":
+            if self.device.type != "cuda" or torch.version.hip is None:
+                raise RuntimeError("the triton backend requires a ROCm GPU")
+            props = torch.cuda.get_device_properties(self.device)
+            if (
+                not getattr(props, "gcnArchName", "").startswith("gfx942")
+                or (patches, special, heads, dim) != (576, 5, 16, 64)
+                or dtype != torch.bfloat16
+                or self.offload_kv
+            ):
+                attention_backend = "reference"
         self.attention_backend = attention_backend
         if self.offload_kv and attention_backend == "vllm":
             raise ValueError("KV offload is not supported by the vllm backend")
@@ -142,7 +157,11 @@ class PagedKVCache:
                 self.attention_kernel = get_kernel(
                     "amd/aiter-flash-attn", revision=_AITER_REVISION
                 )
-            else:
+            elif attention_backend == "triton":
+                from .rocm_paged_attention import PagedAttention
+
+                self.attention_kernel = PagedAttention(total_pages, self.device)
+            elif attention_backend == "flashinfer":
                 import flashinfer
 
                 self.workspace = torch.empty(64 << 20, dtype=torch.uint8, device=device)
@@ -195,6 +214,8 @@ class PagedKVCache:
             "kv": {},
             "page_ids": page_ids,
             "sequence_length": len(active) * self.patches + tokens,
+            "page_count": len(pages),
+            "last_len": tokens % self.patches or self.patches,
             "prefix_page_ids": torch.tensor(
                 prefix_pages, dtype=torch.int32, device=self.device
             ),
@@ -294,6 +315,23 @@ class PagedKVCache:
                 causal=False,
             )
             return output
+        if self.attention_backend == "triton":
+            return self.attention_kernel.run(
+                q,
+                pool,
+                self.pending["page_ids"],
+                self.pending["page_count"],
+                self.pending["last_len"],
+            )
+        if self.attention_backend == "reference":
+            selected = pool.index_select(0, self.pending["page_ids"])
+            key = selected[:, 0].flatten(0, 1)[: self.pending["sequence_length"]]
+            value = selected[:, 1].flatten(0, 1)[: self.pending["sequence_length"]]
+            return torch.nn.functional.scaled_dot_product_attention(
+                q.transpose(0, 1)[None],
+                key.transpose(0, 1)[None],
+                value.transpose(0, 1)[None],
+            )[0].transpose(0, 1)
         return self.attention_kernel.flash_attn_with_kvcache(
             q[None],
             pool[:, 0],

@@ -1,0 +1,209 @@
+"""Split-K noncausal paged attention for the MI300X streaming geometry."""
+
+import torch
+import triton
+import triton.language as tl
+
+
+@triton.jit
+def _partition(
+    Q,
+    KV,
+    Pages,
+    Partial,
+    Maxima,
+    Sums,
+    n_pages,
+    last_len,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    PART: tl.constexpr,
+    GRAPH: tl.constexpr,
+):
+    qb, head, part = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    if GRAPH:
+        last_len = tl.load(n_pages + 1)
+        n_pages = tl.load(n_pages)
+    if part * PART < n_pages:
+        m = tl.arange(0, BM)
+        d = tl.arange(0, 64)
+        n = tl.arange(0, BN)
+        q_row = qb * BM + m
+        q = tl.load(
+            Q + (q_row[:, None] * 16 + head) * 64 + d[None, :], q_row[:, None] < 581, 0
+        )
+        maximum = tl.full((BM,), float("-inf"), tl.float32)
+        total = tl.full((BM,), 0, tl.float32)
+        acc = tl.full((BM, 64), 0, tl.float32)
+        first = part * PART
+        for p in range(tl.minimum(PART, n_pages - first)):
+            page = first + p
+            physical = tl.load(Pages + page)
+            limit = tl.where(page == n_pages - 1, last_len, 576)
+            base = KV + physical.to(tl.int64) * (2 * 576 * 16 * 64)
+            for tile in range(tl.cdiv(limit, BN)):
+                row = tile * BN + n
+                address = base + (row[:, None] * 16 + head) * 64 + d[None, :]
+                k = tl.load(address, row[:, None] < limit, 0)
+                logits = tl.dot(q, tl.trans(k)) * 0.18033688011112042
+                logits = tl.where(row[None, :] < limit, logits, float("-inf"))
+                updated = tl.maximum(maximum, tl.max(logits, 1))
+                alpha = tl.exp2(maximum - updated)
+                prob = tl.exp2(logits - updated[:, None])
+                v = tl.load(address + 576 * 16 * 64, row[:, None] < limit, 0)
+                acc = tl.dot(prob.to(tl.bfloat16), v, acc * alpha[:, None])
+                total = total * alpha + tl.sum(prob, 1)
+                maximum = updated
+        row = ((part * triton.cdiv(581, BM) + qb) * 16 + head) * BM + m
+        tl.store(Partial + row[:, None] * 64 + d[None, :], acc)
+        tl.store(Maxima + row, maximum)
+        tl.store(Sums + row, total)
+
+
+@triton.jit
+def _merge(
+    Partial,
+    Maxima,
+    Sums,
+    Output,
+    parts,
+    BM: tl.constexpr,
+    BP: tl.constexpr,
+    MR: tl.constexpr,
+    PART: tl.constexpr,
+    GRAPH: tl.constexpr,
+):
+    if GRAPH:
+        parts = tl.cdiv(tl.load(parts), PART)
+    group, head = tl.program_id(0), tl.program_id(1)
+    q = group * MR + tl.arange(0, MR)
+    p = tl.arange(0, BP)
+    d = tl.arange(0, 64)
+    row = ((p[:, None] * triton.cdiv(581, BM) + q[None, :] // BM) * 16 + head) * BM
+    row += q[None, :] % BM
+    valid = (p[:, None] < parts) & (q[None, :] < 581)
+    maximum = tl.load(Maxima + row, valid, float("-inf"))
+    denominator = tl.load(Sums + row, valid, 0)
+    largest = tl.max(maximum, 0)
+    weight = tl.exp2(maximum - tl.where(q < 581, largest, 0)[None, :])
+    acc = tl.load(
+        Partial + row[:, :, None] * 64 + d[None, None, :], valid[:, :, None], 0
+    )
+    value = tl.sum(acc * weight[:, :, None], 0)
+    total = tl.sum(denominator * weight, 0)
+    tl.store(
+        Output + (q[:, None] * 16 + head) * 64 + d[None, :],
+        value / total[:, None],
+        q[:, None] < 581,
+    )
+
+
+@triton.jit
+def _store_packed(
+    K, V, KV, Meta, KS: tl.constexpr, VS: tl.constexpr, BLOCK: tl.constexpr
+):
+    idx = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    token, head, channel = idx // 1024, idx // 64 % 16, idx % 64
+    is_patch = token < 576
+    special = tl.load(Meta + 3) + token - 576
+    page = tl.where(is_patch, tl.load(Meta + 2), special // 576)
+    row = tl.where(is_patch, token, special % 576)
+    dst = (page.to(tl.int64) * 1152 + row) * 1024 + idx % 1024
+    k_idx = head * KS[0] + token * KS[1] + channel * KS[2]
+    v_idx = head * VS[0] + token * VS[1] + channel * VS[2]
+    k = tl.load(K + k_idx, token < 581, 0)
+    v = tl.load(V + v_idx, token < 581, 0)
+    tl.store(KV + dst, k, token < 581)
+    tl.store(KV + dst + 576 * 1024, v, token < 581)
+
+
+class PagedAttention:
+    """Reuse scratch space across layers on the same stream."""
+
+    def __init__(self, capacity, device, *, block_m=128, part_pages=4):
+        self.block_m = block_m
+        self.part_pages = part_pages
+        q_blocks = triton.cdiv(581, block_m)
+        self.max_parts = triton.cdiv(capacity, part_pages)
+        rows = self.max_parts * q_blocks * 16 * block_m
+        self.partial = torch.empty((rows, 64), device=device, dtype=torch.float32)
+        self.maxima = torch.empty(rows, device=device, dtype=torch.float32)
+        self.sums = torch.empty_like(self.maxima)
+
+    def run(self, query, pool, page_ids, page_count, last_len):
+        parts = triton.cdiv(page_count, self.part_pages)
+        output = torch.empty_like(query)
+        q_blocks = triton.cdiv(581, self.block_m)
+        _partition[(q_blocks, 16, parts)](
+            query,
+            pool,
+            page_ids,
+            self.partial,
+            self.maxima,
+            self.sums,
+            page_count,
+            last_len,
+            self.block_m,
+            64,
+            self.part_pages,
+            False,
+            num_warps=4,
+        )
+        _merge[(triton.cdiv(581, 16), 16)](
+            self.partial,
+            self.maxima,
+            self.sums,
+            output,
+            parts,
+            self.block_m,
+            triton.next_power_of_2(parts),
+            16,
+            self.part_pages,
+            False,
+            num_warps=4,
+        )
+        return output
+
+    def run_graph(self, query, key, value, pool, page_ids, meta):
+        """Append to scratch slots and attend using graph-owned GPU metadata."""
+        _store_packed[(triton.cdiv(581 * 1024, 2048),)](
+            key,
+            value,
+            pool,
+            meta,
+            key.stride(),
+            value.stride(),
+            2048,
+            num_warps=4,
+        )
+        q_blocks = triton.cdiv(581, self.block_m)
+        output = torch.empty_like(query)
+        _partition[(q_blocks, 16, self.max_parts)](
+            query,
+            pool,
+            page_ids,
+            self.partial,
+            self.maxima,
+            self.sums,
+            meta,
+            0,
+            self.block_m,
+            64,
+            self.part_pages,
+            True,
+            num_warps=4,
+        )
+        _merge[(triton.cdiv(581, 16), 16)](
+            self.partial,
+            self.maxima,
+            self.sums,
+            output,
+            meta,
+            self.block_m,
+            triton.next_power_of_2(self.max_parts),
+            16,
+            self.part_pages,
+            True,
+            num_warps=4,
+        )
+        return output
