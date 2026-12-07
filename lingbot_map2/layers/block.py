@@ -2,7 +2,6 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # Transformer blocks for online inference. See LICENSES/THIRD_PARTY.md.
 
-import torch
 from torch import nn
 from torch.nn import functional as F
 
@@ -23,10 +22,12 @@ class Attention(nn.Module):
         self.rope = rope
 
     def project(self, x):
-        batch, tokens, _ = x.shape
+        return self.split_projection(self.qkv(x))
+
+    def split_projection(self, projected):
+        batch, tokens, _ = projected.shape
         q, k, v = (
-            self.qkv(x)
-            .reshape(batch, tokens, 3, self.num_heads, self.head_dim)
+            projected.reshape(batch, tokens, 3, self.num_heads, self.head_dim)
             .permute(2, 0, 3, 1, 4)
             .unbind(0)
         )

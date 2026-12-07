@@ -2,13 +2,19 @@
 
 """Online streaming with a transactional paged KV cache."""
 
+from typing import NamedTuple
+
 import numpy as np
 import torch
 from torch.nn import functional as F
 
 from ..layers.flashinfer_cache import PagedKVCache
 from ..layers.rope import apply_rotary_emb, apply_rotary_emb_components
-from ..utils.pose_enc import decode_predictions
+from ..utils.pose_enc import (
+    decode_predictions,
+    pack_predictions,
+    unpack_cpu_predictions,
+)
 from .base import finish_global, join_images, pack_tokens, unpack_tokens
 
 
@@ -28,6 +34,19 @@ def prepare_global(block, tokens, rope, *, natural_tokens=False):
         rotate(key, frequencies),
         value,
     )
+
+
+class _CapturedAggregation(NamedTuple):
+    graph: torch.cuda.CUDAGraph
+    image: torch.Tensor
+    pages: torch.Tensor
+    meta: torch.Tensor
+    temporal: torch.Tensor
+    features: dict
+    depth: tuple | None
+    packed: tuple | None
+    control: torch.Tensor | None
+    camera_resources: tuple | None
 
 
 class Stream:
@@ -52,6 +71,12 @@ class Stream:
         self._camera = None
         self._closed = False
         self._hip_graph = hip_graph
+        self._fast_camera_graph = (
+            getattr(model, "_mi300x_fast", False)
+            and hip_graph
+            and self.output_device.type == "cpu"
+            and model.config.max_frames <= 1024
+        )
         self._graph = None
 
     @property
@@ -103,7 +128,14 @@ class Stream:
         image = self.model.prepare(frame)
         if image.shape[1] != 1:
             raise ValueError("online accepts exactly one frame per call")
-        image = image.detach().to(self.model.device, copy=True)
+        image = image.detach()
+        direct_graph_input = (
+            self._fast_camera_graph
+            and self._graph is not None
+            and image.device.type == "cpu"
+        )
+        if not direct_graph_input:
+            image = image.to(self.model.device, copy=True)
         if not self.ready and len(self._pending) + 1 < self.model.config.scale_frames:
             self._pending.append(image)
             return None
@@ -111,32 +143,38 @@ class Stream:
         count, height, width = images.shape[1], *images.shape[-2:]
         native = self.model._native
         needed = {4, 11, 17, 23} if native.depth_head is not None else {23}
-        graph_depth = None
+        graph_depth = packed = None
         if self._paged is not None:
-            self._paged.begin()
+            self._paged.begin(
+                host_page_table=self._fast_camera_graph
+                and self._paged.attention_backend == "triton"
+            )
         if (
             self._hip_graph
             and self._paged is not None
             and self._paged.attention_backend == "triton"
         ):
-            features, graph_depth = self._replay_aggregation(images, needed)
+            features, graph_depth, packed = self._replay_aggregation(images, needed)
             prefix_kv = []
         else:
             features, prefix_kv = self._aggregate(images, needed)
-        with torch.autocast("cuda", enabled=False):
-            poses, camera = native.camera_head(features[23].float(), self._camera)
-            output = {"pose_enc": poses}
-            if native.depth_head is not None:
-                depth, confidence = (
-                    self._depth_predictions(native.depth_head, features, images)
-                    if graph_depth is None
-                    else graph_depth
-                )
-                output.update(depth=depth, depth_conf=confidence)
-        result = decode_predictions(
-            output, (height, width), output_device=self.output_device
-        )
-        del features, output, poses
+        if packed is not None:
+            camera = self._camera
+            result = unpack_cpu_predictions(packed)
+        else:
+            with torch.autocast("cuda", enabled=False):
+                poses, camera = native.camera_head(features[23].float(), self._camera)
+                output = {"pose_enc": poses}
+                if native.depth_head is not None:
+                    depth, confidence = (
+                        self._depth_predictions(native.depth_head, features, images)
+                        if graph_depth is None
+                        else graph_depth
+                    )
+                    output.update(depth=depth, depth_conf=confidence)
+            result = decode_predictions(
+                output, (height, width), output_device=self.output_device
+            )
         result["frame_indices"] = (
             np.arange(self._count, self._count + count)
             if self.output_device.type == "cpu"
@@ -264,8 +302,10 @@ class Stream:
         pending = pool.pending
         agg = self.model._native.aggregator
         height, width = images.shape[-2:]
-        if self._graph is None:
-            temporal = agg.rope3d(
+        state = self._graph
+        if state is None:
+            static_image = torch.empty_like(images)
+            static_temporal = agg.rope3d(
                 1,
                 height // 16,
                 width // 16,
@@ -274,56 +314,93 @@ class Stream:
                 f_start=self._count,
                 f_end=self._count + 1,
             )
-        if self._graph is None:
-            static_image = torch.empty_like(images)
-            pages = torch.empty(
-                pool.total_pages, dtype=torch.int32, device=images.device
-            )
-            meta = torch.empty(4, dtype=torch.int32, device=images.device)
-            static_temporal = torch.empty_like(temporal)
+            control = None
+            if self._fast_camera_graph:
+                control = torch.empty(
+                    pool.total_pages + 5, dtype=torch.int32, device=images.device
+                )
+                meta, pages = control[:5], control[5:]
+            else:
+                pages = torch.empty(
+                    pool.total_pages, dtype=torch.int32, device=images.device
+                )
+                meta = torch.empty(4, dtype=torch.int32, device=images.device)
         else:
-            graph, static_image, pages, meta, static_temporal, features, depth = (
-                self._graph
+            static_image, pages, meta, static_temporal = (
+                state.image,
+                state.pages,
+                state.meta,
+                state.temporal,
+            )
+            control = state.control
+            # Only the temporal part changes after capture.
+            time_dims = agg.rope3d.fhw_dim[0] // 2
+            static_temporal[..., :time_dims].copy_(
+                agg.rope3d.freqs[self._count, :time_dims]
             )
 
-        static_image.copy_(images)
-        pages[: pending["page_count"]].copy_(pending["page_ids"])
-        meta.copy_(
-            torch.tensor(
-                [
-                    pending["page_count"],
-                    pending["last_len"],
-                    pending["page"],
-                    pool.patch_pages * pool.patches + pool.count * pool.special,
-                ],
-                dtype=torch.int32,
-            )
+        static_image.copy_(
+            images, non_blocking=self._fast_camera_graph and images.is_pinned()
         )
-        if self._graph is not None:
-            # Only time changes between frames. Spatial phases are fixed at capture.
-            temporal_dim = agg.rope3d.fhw_dim[0] // 2
-            static_temporal[..., :temporal_dim].copy_(
-                agg.rope3d.freqs[self._count, :temporal_dim]
-            )
+        control_values = [
+            pending["page_count"],
+            pending["last_len"],
+            pending["page"],
+            pool.patch_pages * pool.patches + pool.count * pool.special,
+        ]
+        if control is None:
+            pages[: pending["page_count"]].copy_(pending["page_ids"])
+            meta.copy_(torch.tensor(control_values, dtype=torch.int32))
         else:
-            static_temporal.copy_(temporal)
-        if self._graph is None:
+            control_values.extend((self._count, *pending["page_ids"]))
+            control[: len(control_values)].copy_(
+                torch.tensor(control_values, dtype=torch.int32)
+            )
+
+        if state is None:
             inputs = (pages, meta, static_temporal)
-            head = self.model._native.depth_head
-            # Returning GPU outputs would alias the graph buffers on the next frame.
-            capture_depth = head is not None and self.output_device.type == "cpu"
+            native = self.model._native
+            capture_depth = (
+                native.depth_head is not None and self.output_device.type == "cpu"
+            )
+            camera_resources = None
+            if self._fast_camera_graph:
+                camera_bank, weights = native.camera_head.prepare_static(
+                    self._camera, self.model.config.max_frames
+                )
+                camera_stream = torch.cuda.Stream(device=images.device)
+                camera_resources = (camera_bank, weights, camera_stream)
 
             def build():
-                f, _ = self._aggregate(static_image, needed, inputs)
+                features, _ = self._aggregate(static_image, needed, inputs)
+                pose = None
                 with torch.autocast("cuda", enabled=False):
+                    if camera_resources is not None:
+                        main = torch.cuda.current_stream(images.device)
+                        camera_stream.wait_stream(main)
+                        with torch.cuda.stream(camera_stream):
+                            pose, _ = native.camera_head(
+                                features[23].float(),
+                                camera_bank,
+                                index=meta[4:5].long(),
+                                fast_weights=weights,
+                            )
                     depth = (
-                        self._depth_predictions(head, f, static_image)
+                        self._depth_predictions(
+                            native.depth_head, features, static_image
+                        )
                         if capture_depth
                         else None
                     )
-                return f, depth
+                    packed = None
+                    if camera_resources is not None:
+                        main.wait_stream(camera_stream)
+                        output = {"pose_enc": pose}
+                        if depth is not None:
+                            output.update(depth=depth[0], depth_conf=depth[1])
+                        packed = pack_predictions(output, (height, width))
+                return features, depth, packed
 
-            # Load Triton kernels and warm the ROCm handles on the capture stream.
             current = torch.cuda.current_stream(images.device)
             capture = torch.cuda.Stream(device=images.device)
             capture.wait_stream(current)
@@ -332,8 +409,8 @@ class Stream:
             current.wait_stream(capture)
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph, stream=capture):
-                features, depth = build()
-            self._graph = (
+                features, depth, packed = build()
+            state = _CapturedAggregation(
                 graph,
                 static_image,
                 pages,
@@ -341,11 +418,19 @@ class Stream:
                 static_temporal,
                 features,
                 depth,
+                packed,
+                control,
+                camera_resources,
             )
+            self._graph = state
             self.model.metadata["hip_graph_active"] = True
-        graph.replay()
+            if camera_resources is not None:
+                self.model.metadata.update(
+                    mi300x_fast_active=True, camera_trunk_weights="int8"
+                )
+        state.graph.replay()
         pending["written"].update(range(pool.layers))
-        return features, depth
+        return state.features, state.depth, state.packed
 
     def close(self):
         if self._closed:

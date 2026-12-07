@@ -22,16 +22,21 @@ def write_manifest(path, metadata):
     temporary.replace(path)
 
 
-def _prefetch_images(paths, decoder, width, height):
+def _prefetch_images(paths, decoder, width, height, *, pin_memory=False):
     """Keep one ordered decode in flight while the current frame is processed."""
     paths = iter(paths)
     first = next(paths, None)
     if first is None:
         return
-    pending = decoder.submit(load_images, [first], width, height)
+
+    def decode(path):
+        image = load_images([path], width, height)
+        return image.pin_memory() if pin_memory else image
+
+    pending = decoder.submit(decode, first)
     for path in paths:
         image = pending.result()
-        pending = decoder.submit(load_images, [path], width, height)
+        pending = decoder.submit(decode, path)
         yield image
     yield pending.result()
 
@@ -84,7 +89,14 @@ def main(argv=None):
         action="store_true",
         help="decode the next image on one worker while the GPU processes the current frame",
     )
+    parser.add_argument(
+        "--mi300x-fast",
+        action="store_true",
+        help="enable the MI300X profile with INT8 camera weights and FP32 math outside the weight quantization",
+    )
     args = parser.parse_args(argv)
+    if args.mi300x_fast and not args.hip_graph:
+        parser.error("--mi300x-fast requires --hip-graph")
     if args.hip_graph and args.attention_backend != "triton":
         parser.error("--hip-graph requires --attention-backend triton")
     output = Path(args.output)
@@ -117,6 +129,7 @@ def main(argv=None):
         compile=args.compile and args.attention_backend != "triton",
         max_frames=args.max_frames,
         attention_backend=args.attention_backend,
+        **({"mi300x_fast": True} if args.mi300x_fast else {}),
         **({"backbone_bf16": True} if args.backbone_bf16 else {}),
     )
     if args.compile and args.attention_backend == "triton":
@@ -152,7 +165,13 @@ def main(argv=None):
         with executor as decoder, model.create_stream(**stream_options) as stream:
             written = 0
             arrivals = (
-                _prefetch_images(paths, decoder, model.width, model.height)
+                _prefetch_images(
+                    paths,
+                    decoder,
+                    model.width,
+                    model.height,
+                    pin_memory=args.mi300x_fast,
+                )
                 if decoder is not None
                 else paths
             )
@@ -181,6 +200,11 @@ def main(argv=None):
         metadata.update(status="failed", error=f"{type(error).__name__}: {error}")
         write_manifest(manifest, metadata)
         raise
+    if args.mi300x_fast:
+        metadata["mi300x_fast_active"] = model.metadata.get("mi300x_fast_active", False)
+        metadata["camera_trunk_weights"] = model.metadata.get(
+            "camera_trunk_weights", "fp32"
+        )
     metadata["attention_backend_resolved"] = model.metadata[
         "attention_backend_resolved"
     ]

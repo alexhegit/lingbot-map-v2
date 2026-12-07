@@ -32,6 +32,18 @@ class CameraBlock(Block):
         x = x + self.ls2(self.mlp(self.norm2(x)))
         return x, new_key, new_value
 
+    def forward_static(self, x, bank, layer, index, weights):
+        from ..layers.rocm_camera import attention
+
+        qkv, project, first, second = weights
+        q, k, v = self.attn.split_projection(qkv(self.norm1(x)))
+        key, value = bank[f"k_{layer}"], bank[f"v_{layer}"]
+        output = attention(q, key, value, k, v, index, 32)
+        output = output.transpose(1, 2).reshape(x.shape)
+        x = x + self.ls1(self.attn.proj_drop(project(output)))
+        ff = self.mlp.drop(self.mlp.act(first(self.norm2(x))))
+        return x + self.ls2(self.mlp.drop(second(ff)))
+
     def forward(self, x, bank, layer):
         key_name, value_name = f"k_{layer}", f"v_{layer}"
         if self._compiled_forward is not None and key_name in bank:
@@ -79,13 +91,45 @@ class CameraHead(nn.Module):
             in_features=dim_in, hidden_features=dim_in // 2, out_features=9, drop=0
         )
 
-    def forward(self, features, cache=None):
+    def prepare_static(self, cache, capacity):
+        from ..layers.rocm_camera import CameraProjection
+
+        banks = []
+        for old in cache:
+            bank = {}
+            for name, tensor in old.items():
+                prefix = tensor.flatten(2, 3)
+                shape = (*prefix.shape[:2], capacity, prefix.shape[-1])
+                # The current frame writes only the unpublished slot. Retry
+                # overwrites that same slot after a transient or failed frame.
+                value = prefix.new_empty(shape)
+                value[:, :, : prefix.size(2)].copy_(prefix)
+                bank[name] = value
+            banks.append(bank)
+        weights = [
+            tuple(
+                CameraProjection(layer)
+                for layer in (
+                    block.attn.qkv,
+                    block.attn.proj,
+                    block.mlp.fc1,
+                    block.mlp.fc2,
+                )
+            )
+            for block in self.trunk
+        ]
+        return banks, weights
+
+    def forward(self, features, cache=None, *, index=None, fast_weights=None):
         tokens = self.token_norm(features[:, :, 0])
-        banks = (
-            [dict(bank) for bank in cache]
-            if cache is not None
-            else [{} for _ in range(self.num_iterations)]
-        )
+        if index is None:
+            banks = (
+                [dict(bank) for bank in cache]
+                if cache is not None
+                else [{} for _ in range(self.num_iterations)]
+            )
+        else:
+            banks = cache
         prediction = None
         poses = []
         for iteration, bank in enumerate(banks):
@@ -100,7 +144,12 @@ class CameraHead(nn.Module):
             modulated = gate * (self.adaln_norm(tokens) * (1 + scale) + shift)
             modulated = modulated + tokens
             for layer, block in enumerate(self.trunk):
-                modulated = block(modulated, bank, layer)
+                if index is None:
+                    modulated = block(modulated, bank, layer)
+                else:
+                    modulated = block.forward_static(
+                        modulated, bank, layer, index, fast_weights[layer]
+                    )
             delta = self.pose_branch(self.trunk_norm(modulated))
             prediction = delta if prediction is None else prediction + delta
             poses.append(

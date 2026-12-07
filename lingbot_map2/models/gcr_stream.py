@@ -86,6 +86,7 @@ class GCRStream:
         width=None,
         height=None,
         attention_backend="auto",
+        mi300x_fast=False,
     ):
         _validate_attention_backend(attention_backend)
         self._native = native
@@ -94,6 +95,7 @@ class GCRStream:
         self.width = config.width if width is None else width
         self.height = config.height if height is None else height
         self.attention_backend = _preflight_attention_backend(attention_backend)
+        self._mi300x_fast = mi300x_fast
         self.metadata.update(
             attention_backend_requested=attention_backend,
             attention_backend_resolved=self.attention_backend,
@@ -141,11 +143,18 @@ class GCRStream:
             raise ValueError(
                 "expected float32 [1, N, 3, height, width] at configured geometry"
             )
-        valid = (
-            torch.isfinite(frames).all()
-            & (frames.min() >= -1e-6)
-            & (frames.max() <= 1 + 1e-6)
-        )
+        if self._mi300x_fast and frames.device.type == "cpu":
+            # Reductions propagate NaN, and both infinity signs fail the range check.
+            values = frames.detach().numpy()
+            valid = values.min() >= np.float32(-1e-6) and values.max() <= np.float32(
+                1 + 1e-6
+            )
+        else:
+            valid = (
+                torch.isfinite(frames).all()
+                & (frames.min() >= -1e-6)
+                & (frames.max() <= 1 + 1e-6)
+            )
         if not bool(valid):
             raise ValueError("expected finite RGB in [0, 1]")
         return frames
@@ -237,6 +246,8 @@ class GCRStream:
             depth_chunk_size=depth_chunk_size,
         )
         self._stream = stream
+        if self._mi300x_fast:
+            self.metadata.update(mi300x_fast_active=False, camera_trunk_weights="fp32")
         if hip_graph:
             self.metadata["hip_graph_active"] = False
         else:
@@ -280,6 +291,7 @@ def load_model(
     max_frames=None,
     backbone_bf16=False,
     attention_backend="auto",
+    mi300x_fast=False,
 ):
     """Load the published causal weights/config pair. No default weights exist."""
     _validate_attention_backend(attention_backend)
@@ -336,6 +348,20 @@ def load_model(
         ),
         "compile": False,
     }
+    if mi300x_fast:
+        props = torch.cuda.get_device_properties(target)
+        if (
+            attention_backend != "triton"
+            or not props.gcnArchName.startswith("gfx942")
+            or torch.get_default_dtype() != torch.float32
+        ):
+            raise ValueError(
+                "mi300x_fast requires gfx942, Triton, and FP32 default dtype"
+            )
+        if native.depth_head is not None:
+            native.depth_head.to(memory_format=torch.channels_last)
+        metadata["mi300x_fast_requested"] = True
+
     model = GCRStream(
         native,
         replace(spec, max_frames=capacity),
@@ -343,5 +369,6 @@ def load_model(
         width=width,
         height=height,
         attention_backend=attention_backend,
+        mi300x_fast=mi300x_fast,
     )
     return model.compile() if compile else model

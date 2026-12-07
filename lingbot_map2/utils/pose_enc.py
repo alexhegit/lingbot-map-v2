@@ -4,6 +4,7 @@
 
 import numpy as np
 import torch
+
 from .rotation import quat_to_mat
 
 
@@ -84,8 +85,7 @@ def pose_encoding_to_extri_intri(
     return extrinsics, intrinsics
 
 
-def decode_predictions(output, image_hw, *, output_device="cpu"):
-    """Decode native pose and geometry outputs for a completed streaming step."""
+def _prediction_tensors(output, image_hw):
     height, width = image_hw
     encoding = output["pose_enc"]
     if isinstance(encoding, (list, tuple)):
@@ -104,7 +104,37 @@ def decode_predictions(output, image_hw, *, output_device="cpu"):
     for key in ("depth", "depth_conf"):
         if key in output:
             result[key] = output[key][0].float()
-    target = poses.device if output_device is None else torch.device(output_device)
+    return result
+
+
+def pack_predictions(output, image_hw):
+    values = _prediction_tensors(output, image_hw)
+    packed = torch.cat([value.reshape(-1) for value in values.values()])
+    layout = tuple((name, value.shape, value.numel()) for name, value in values.items())
+    return packed, layout
+
+
+def unpack_cpu_predictions(bundle):
+    tensor, layout = bundle
+    packed = tensor.cpu().numpy()
+    if not np.isfinite(packed).all():
+        raise RuntimeError("model produced non-finite predictions")
+    result = {}
+    offset = 0
+    for name, shape, width in layout:
+        result[name] = packed[offset : offset + width].reshape(shape)
+        offset += width
+    return result
+
+
+def decode_predictions(output, image_hw, *, output_device="cpu"):
+    """Decode native pose and geometry outputs for a completed streaming step."""
+    result = _prediction_tensors(output, image_hw)
+    target = (
+        result["poses_c2w"].device
+        if output_device is None
+        else torch.device(output_device)
+    )
     if target.type == "cpu":
         result = {key: value.cpu().numpy() for key, value in result.items()}
         finite = all(np.isfinite(value).all() for value in result.values())

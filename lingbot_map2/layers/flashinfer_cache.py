@@ -171,7 +171,7 @@ class PagedKVCache:
                     self.workspace, kv_layout="NHD", backend="fa2"
                 )
 
-    def begin(self):
+    def begin(self, *, host_page_table=False):
         if self.pending is not None:
             raise RuntimeError("nested append")
         if self.count >= self.capacity:
@@ -187,16 +187,23 @@ class PagedKVCache:
         pages = [p for _, p in active] + list(
             range(self.patch_pages, self.patch_pages + math.ceil(tokens / self.patches))
         )
-        page_ids = torch.tensor(pages, dtype=torch.int32, device=self.device)
-        prefix_active = [(i, p) for i, p in active if p != page]
-        prefix_tokens = self.count * self.special
-        prefix_pages = [p for _, p in prefix_active] + list(
-            range(
-                self.patch_pages,
-                self.patch_pages + math.ceil(prefix_tokens / self.patches),
+        if host_page_table:
+            if self.attention_backend != "triton":
+                raise ValueError("host page tables require the Triton HIP graph")
+            page_ids = pages
+            prefix_pages = None
+            prefix_length = None
+        else:
+            page_ids = torch.tensor(pages, dtype=torch.int32, device=self.device)
+            prefix_active = [(i, p) for i, p in active if p != page]
+            prefix_tokens = self.count * self.special
+            prefix_pages = [p for _, p in prefix_active] + list(
+                range(
+                    self.patch_pages,
+                    self.patch_pages + math.ceil(prefix_tokens / self.patches),
+                )
             )
-        )
-        prefix_length = len(prefix_active) * self.patches + prefix_tokens
+            prefix_length = len(prefix_active) * self.patches + prefix_tokens
         if self.attention_backend == "vllm":
             # These IDs originate from the cache's Python allocator, so validate
             # them before materializing the GPU table. Re-validating with
@@ -218,8 +225,10 @@ class PagedKVCache:
             "sequence_length": len(active) * self.patches + tokens,
             "page_count": len(pages),
             "last_len": tokens % self.patches or self.patches,
-            "prefix_page_ids": torch.tensor(
-                prefix_pages, dtype=torch.int32, device=self.device
+            "prefix_page_ids": (
+                torch.tensor(prefix_pages, dtype=torch.int32, device=self.device)
+                if prefix_pages is not None
+                else None
             ),
             "prefix_length": prefix_length,
         }
