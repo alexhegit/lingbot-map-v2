@@ -7,20 +7,25 @@ import torch
 from torch.nn import functional as F
 
 from ..layers.flashinfer_cache import PagedKVCache
-from ..layers.rope import apply_rotary_emb
+from ..layers.rope import apply_rotary_emb, apply_rotary_emb_components
 from ..utils.pose_enc import decode_predictions
 from .base import finish_global, join_images, pack_tokens, unpack_tokens
 
 
-def prepare_global(block, tokens, rope):
+def prepare_global(block, tokens, rope, *, natural_tokens=False):
     _batch, frames, patches, _channels = tokens.shape
-    packed = pack_tokens(tokens, 5)
-    frequencies = pack_tokens(rope.reshape(1, 1, frames, patches, -1), 5)
+    if natural_tokens:
+        packed = tokens.flatten(1, 2)
+        frequencies = rope
+    else:
+        packed = pack_tokens(tokens, 5)
+        frequencies = pack_tokens(rope.reshape(1, 1, frames, patches, -1), 5)
     query, key, value = block.attn.project(block.norm1(packed))
+    rotate = apply_rotary_emb_components if natural_tokens else apply_rotary_emb
     return (
         packed,
-        apply_rotary_emb(query, frequencies),
-        apply_rotary_emb(key, frequencies),
+        rotate(query, frequencies),
+        rotate(key, frequencies),
         value,
     )
 
@@ -106,6 +111,7 @@ class Stream:
         count, height, width = images.shape[1], *images.shape[-2:]
         native = self.model._native
         needed = {4, 11, 17, 23} if native.depth_head is not None else {23}
+        graph_depth = None
         if self._paged is not None:
             self._paged.begin()
         if (
@@ -113,7 +119,7 @@ class Stream:
             and self._paged is not None
             and self._paged.attention_backend == "triton"
         ):
-            features = self._replay_aggregation(images, needed)
+            features, graph_depth = self._replay_aggregation(images, needed)
             prefix_kv = []
         else:
             features, prefix_kv = self._aggregate(images, needed)
@@ -121,14 +127,10 @@ class Stream:
             poses, camera = native.camera_head(features[23].float(), self._camera)
             output = {"pose_enc": poses}
             if native.depth_head is not None:
-                dpt_kwargs = {}
-                if self._depth_chunk_size is not None:
-                    dpt_kwargs["frames_chunk_size"] = self._depth_chunk_size
-                depth, confidence = native.depth_head(
-                    [features[i].float() for i in (4, 11, 17, 23)],
-                    images=images.float(),
-                    patch_start_idx=5,
-                    **dpt_kwargs,
+                depth, confidence = (
+                    self._depth_predictions(native.depth_head, features, images)
+                    if graph_depth is None
+                    else graph_depth
                 )
                 output.update(depth=depth, depth_conf=confidence)
         result = decode_predictions(
@@ -171,6 +173,17 @@ class Stream:
         self._pending.clear()
         return result
 
+    def _depth_predictions(self, head, features, images):
+        kwargs = {}
+        if self._depth_chunk_size is not None:
+            kwargs["frames_chunk_size"] = self._depth_chunk_size
+        return head(
+            [features[i].float() for i in (4, 11, 17, 23)],
+            images=images.float(),
+            patch_start_idx=5,
+            **kwargs,
+        )
+
     def _aggregate(self, images, needed, graph_inputs=None):
         count = images.shape[1]
         agg = self.model._native.aggregator
@@ -183,6 +196,10 @@ class Stream:
                     images, 1, temporal=graph_inputs[2]
                 )
             patches, channels = tokens.shape[-2:]
+            if graph_inputs is not None:
+                spatial = agg.rope.phases(spatial, agg.frame_blocks[0].attn.head_dim)
+            natural_tokens = graph_inputs is not None
+            prepare_options = {"natural_tokens": True} if natural_tokens else {}
             for layer, block in enumerate(agg.global_blocks):
                 frame_tokens = agg.frame_blocks[layer](
                     tokens.reshape(count, patches, channels), pos=spatial
@@ -190,11 +207,11 @@ class Stream:
                 compiled = self.model._compiled
                 if compiled is None:
                     packed, query, key, value = prepare_global(
-                        block, frame_tokens, temporal
+                        block, frame_tokens, temporal, **prepare_options
                     )
                 else:
                     packed, query, key, value = compiled[layer][0](
-                        frame_tokens, temporal
+                        frame_tokens, temporal, **prepare_options
                     )
                 if self._paged is None:
                     output = F.scaled_dot_product_attention(query, key, value)
@@ -207,13 +224,15 @@ class Stream:
                     prefix_kv.append((k_unpacked, v_unpacked))
                 elif graph_inputs is not None:
                     page_ids, meta, _ = graph_inputs
+                    query = query[0].transpose(0, 1)
                     output = self._paged.attention_kernel.run_graph(
-                        query[0].transpose(0, 1).contiguous().to(self._paged.dtype),
+                        query.to(self._paged.dtype),
                         key[0].to(self._paged.dtype),
                         value[0].to(self._paged.dtype),
                         self._paged.pool[layer],
                         page_ids,
                         meta,
+                        **({"specials_first": True} if natural_tokens else {}),
                     )
                 else:
                     dtype = self._paged.dtype
@@ -232,7 +251,10 @@ class Stream:
                     if compiled is None
                     else compiled[layer][1](packed, output)
                 )
-                tokens = unpack_tokens(tokens, count, patches, 5)
+                if natural_tokens:
+                    tokens = tokens.reshape(1, count, patches, channels)
+                else:
+                    tokens = unpack_tokens(tokens, count, patches, 5)
                 if layer in needed:
                     features[layer] = torch.cat((frame_tokens, tokens), dim=-1)
         return features, prefix_kv
@@ -242,15 +264,16 @@ class Stream:
         pending = pool.pending
         agg = self.model._native.aggregator
         height, width = images.shape[-2:]
-        temporal = agg.rope3d(
-            1,
-            height // 16,
-            width // 16,
-            5,
-            device=images.device,
-            f_start=self._count,
-            f_end=self._count + 1,
-        )
+        if self._graph is None:
+            temporal = agg.rope3d(
+                1,
+                height // 16,
+                width // 16,
+                5,
+                device=images.device,
+                f_start=self._count,
+                f_end=self._count + 1,
+            )
         if self._graph is None:
             static_image = torch.empty_like(images)
             pages = torch.empty(
@@ -259,7 +282,9 @@ class Stream:
             meta = torch.empty(4, dtype=torch.int32, device=images.device)
             static_temporal = torch.empty_like(temporal)
         else:
-            graph, static_image, pages, meta, static_temporal, features = self._graph
+            graph, static_image, pages, meta, static_temporal, features, depth = (
+                self._graph
+            )
 
         static_image.copy_(images)
         pages[: pending["page_count"]].copy_(pending["page_ids"])
@@ -274,24 +299,53 @@ class Stream:
                 dtype=torch.int32,
             )
         )
-        static_temporal.copy_(temporal)
+        if self._graph is not None:
+            # Only time changes between frames. Spatial phases are fixed at capture.
+            temporal_dim = agg.rope3d.fhw_dim[0] // 2
+            static_temporal[..., :temporal_dim].copy_(
+                agg.rope3d.freqs[self._count, :temporal_dim]
+            )
+        else:
+            static_temporal.copy_(temporal)
         if self._graph is None:
             inputs = (pages, meta, static_temporal)
+            head = self.model._native.depth_head
+            # Returning GPU outputs would alias the graph buffers on the next frame.
+            capture_depth = head is not None and self.output_device.type == "cpu"
+
+            def build():
+                f, _ = self._aggregate(static_image, needed, inputs)
+                with torch.autocast("cuda", enabled=False):
+                    depth = (
+                        self._depth_predictions(head, f, static_image)
+                        if capture_depth
+                        else None
+                    )
+                return f, depth
+
             # Load Triton kernels and warm the ROCm handles on the capture stream.
             current = torch.cuda.current_stream(images.device)
             capture = torch.cuda.Stream(device=images.device)
             capture.wait_stream(current)
             with torch.cuda.stream(capture):
-                self._aggregate(static_image, needed, inputs)
+                build()
             current.wait_stream(capture)
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph, stream=capture):
-                features, _ = self._aggregate(static_image, needed, inputs)
-            self._graph = graph, static_image, pages, meta, static_temporal, features
+                features, depth = build()
+            self._graph = (
+                graph,
+                static_image,
+                pages,
+                meta,
+                static_temporal,
+                features,
+                depth,
+            )
             self.model.metadata["hip_graph_active"] = True
         graph.replay()
         pending["written"].update(range(pool.layers))
-        return features
+        return features, depth
 
     def close(self):
         if self._closed:

@@ -41,3 +41,25 @@ def test_mi300x_partition_tail_and_page_order(head_major):
         )[0].transpose(0, 1)
         actual = attention.run(q, kv, pages, count, tail)
         torch.testing.assert_close(actual, expected, atol=0.005, rtol=0)
+
+    # A temporal special-token write can cross a physical page boundary.
+    # Graph mode supplies Q/K/V with the five special tokens first.
+    graph_pages = torch.tensor([3, 4, 5], device="cuda", dtype=torch.int32)
+    meta = torch.tensor([3, 4, 3, 4 * 576 + 575], device="cuda", dtype=torch.int32)
+    key = torch.randn((16, 581, 64), generator=rng, device="cuda", dtype=q.dtype)
+    value = torch.randn((16, 581, 64), generator=rng, device="cuda", dtype=q.dtype)
+    packed_pool = kv.clone()
+    natural_pool = kv.clone()
+    packed = attention.run_graph(q, key, value, packed_pool, graph_pages, meta)
+    natural_q = torch.roll(q.transpose(0, 1).contiguous(), 5, dims=1).transpose(0, 1)
+    natural = attention.run_graph(
+        natural_q,
+        key.roll(5, dims=1),
+        value.roll(5, dims=1),
+        natural_pool,
+        graph_pages,
+        meta,
+        specials_first=True,
+    )
+    torch.testing.assert_close(natural_pool, packed_pool, atol=0, rtol=0)
+    torch.testing.assert_close(natural, packed.roll(5, dims=0), atol=0.005, rtol=0)

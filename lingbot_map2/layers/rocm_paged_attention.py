@@ -21,6 +21,8 @@ def _partition(
     GRAPH: tl.constexpr,
     KV_TOKEN: tl.constexpr,
     KV_HEAD: tl.constexpr,
+    Q_TOKEN: tl.constexpr,
+    Q_HEAD: tl.constexpr,
 ):
     # Nearby launches cover adjacent heads in the same query tile and partition.
     head, qb, part = tl.program_id(0), tl.program_id(1), tl.program_id(2)
@@ -33,7 +35,9 @@ def _partition(
         n = tl.arange(0, BN)
         q_row = qb * BM + m
         q = tl.load(
-            Q + (q_row[:, None] * 16 + head) * 64 + d[None, :], q_row[:, None] < 581, 0
+            Q + q_row[:, None] * Q_TOKEN + head * Q_HEAD + d[None, :],
+            q_row[:, None] < 581,
+            0,
         )
         maximum = tl.full((BM,), float("-inf"), tl.float32)
         total = tl.full((BM,), 0, tl.float32)
@@ -113,6 +117,7 @@ def _store_packed(
     BLOCK: tl.constexpr,
     KV_TOKEN: tl.constexpr,
     KV_HEAD: tl.constexpr,
+    SPECIALS_FIRST: tl.constexpr,
 ):
     idx = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     token, head, channel = idx // 1024, idx // 64 % 16, idx % 64
@@ -121,8 +126,9 @@ def _store_packed(
     page = tl.where(is_patch, tl.load(Meta + 2), special // 576)
     row = tl.where(is_patch, token, special % 576)
     dst = page.to(tl.int64) * (1152 * 1024) + row * KV_TOKEN + head * KV_HEAD + channel
-    k_idx = head * KS[0] + token * KS[1] + channel * KS[2]
-    v_idx = head * VS[0] + token * VS[1] + channel * VS[2]
+    source = tl.where(is_patch, token + 5, token - 576) if SPECIALS_FIRST else token
+    k_idx = head * KS[0] + source * KS[1] + channel * KS[2]
+    v_idx = head * VS[0] + source * VS[1] + channel * VS[2]
     k = tl.load(K + k_idx, token < 581, 0)
     v = tl.load(V + v_idx, token < 581, 0)
     tl.store(KV + dst, k, token < 581)
@@ -155,7 +161,7 @@ class PagedAttention:
 
     def run(self, query, pool, page_ids, page_count, last_len):
         parts = triton.cdiv(page_count, self.part_pages)
-        output = torch.empty_like(query)
+        output = torch.empty(query.shape, device=query.device, dtype=query.dtype)
         q_blocks = triton.cdiv(581, self.block_m)
         _partition[(16, q_blocks, parts)](
             query,
@@ -172,8 +178,10 @@ class PagedAttention:
             False,
             pool.stride(2),
             pool.stride(3),
+            query.stride(0),
+            query.stride(1),
             num_warps=4,
-            waves_per_eu=2,
+            waves_per_eu=3,
         )
         _merge[(triton.cdiv(581, 16), 16)](
             self.partial,
@@ -190,7 +198,9 @@ class PagedAttention:
         )
         return output
 
-    def run_graph(self, query, key, value, pool, page_ids, meta):
+    def run_graph(
+        self, query, key, value, pool, page_ids, meta, *, specials_first=False
+    ):
         """Append to scratch slots and attend using graph-owned GPU metadata."""
         _store_packed[(triton.cdiv(581 * 1024, 2048),)](
             key,
@@ -202,10 +212,11 @@ class PagedAttention:
             2048,
             pool.stride(2),
             pool.stride(3),
+            specials_first,
             num_warps=4,
         )
         q_blocks = triton.cdiv(581, self.block_m)
-        output = torch.empty_like(query)
+        output = torch.empty(query.shape, device=query.device, dtype=query.dtype)
         _partition[(16, q_blocks, self.max_parts)](
             query,
             pool,
@@ -221,8 +232,10 @@ class PagedAttention:
             True,
             pool.stride(2),
             pool.stride(3),
+            query.stride(0),
+            query.stride(1),
             num_warps=4,
-            waves_per_eu=2,
+            waves_per_eu=3,
         )
         _merge[(triton.cdiv(581, 16), 16)](
             self.partial,

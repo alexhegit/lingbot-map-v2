@@ -64,8 +64,7 @@ class DinoV3RotaryPositionEmbedding2D(nn.Module):
         super().__init__()
         self.base = base
 
-    def forward(self, tokens: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
-        dim = tokens.size(-1)
+    def phases(self, positions: torch.Tensor, dim: int):
         if dim % 4:
             raise ValueError("DINOv3 RoPE requires head dimension divisible by four")
         if positions.ndim != 3 or positions.shape[-1] != 2:
@@ -75,12 +74,20 @@ class DinoV3RotaryPositionEmbedding2D(nn.Module):
         coords = 2.0 * (positions.float() - 0.5) / max_hw[:, None, None] - 1.0
         periods = self.base ** (
             2
-            * torch.arange(dim // 4, device=tokens.device, dtype=torch.float32)
+            * torch.arange(dim // 4, device=positions.device, dtype=torch.float32)
             / (dim // 2)
         )
         angles = (2 * np.pi * coords[..., None] / periods).flatten(-2).tile(2)
         cos = torch.where(is_patch[..., None], angles.cos(), 1.0)[:, None]
         sin = torch.where(is_patch[..., None], angles.sin(), 0.0)[:, None]
+        return cos, sin
+
+    def forward(self, tokens: torch.Tensor, positions):
+        cos, sin = (
+            positions
+            if isinstance(positions, tuple)
+            else self.phases(positions, tokens.size(-1))
+        )
         x = tokens.float()
         x1, x2 = x.chunk(2, dim=-1)
         rotated = torch.cat((-x2, x1), dim=-1)
@@ -347,3 +354,14 @@ def apply_rotary_emb(x, freqs):
     x_out = x_real.flatten(3)
 
     return x_out.to(x.dtype)
+
+
+def apply_rotary_emb_components(x, freqs):
+    # Express paired multiplication with real ops so Inductor can fuse the casts.
+    real, imag = torch.view_as_real(freqs).unbind(-1)
+    even, odd = x.to(real.dtype).unflatten(-1, (-1, 2)).unbind(-1)
+    return (
+        torch.stack((even * real - odd * imag, even * imag + odd * real), -1)
+        .flatten(-2)
+        .to(x.dtype)
+    )
