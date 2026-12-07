@@ -6,7 +6,8 @@ import torch
     torch.version.hip is None or not torch.cuda.is_available(),
     reason="requires a ROCm GPU",
 )
-def test_mi300x_partition_tail_and_page_order():
+@pytest.mark.parametrize("head_major", [False, True])
+def test_mi300x_partition_tail_and_page_order(head_major):
     props = torch.cuda.get_device_properties(0)
     if not props.gcnArchName.startswith("gfx942"):
         pytest.skip("requires gfx942")
@@ -19,6 +20,9 @@ def test_mi300x_partition_tail_and_page_order():
     )
     pages = torch.randperm(15, generator=rng, device="cuda", dtype=torch.int32)
     attention = PagedAttention(15, torch.device("cuda:0"))
+    if head_major:
+        kv = attention.pool(kv.shape, device=kv.device, dtype=kv.dtype).copy_(kv)
+        assert kv.stride(2) == kv.shape[-1]
     boundary = attention.part_pages
     for count, tail in (
         (1, 1),

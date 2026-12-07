@@ -123,6 +123,12 @@ class PagedKVCache:
             self.vllm_scale = torch.tensor(1.0, dtype=torch.float32, device=device)
         else:
             layer_shape = (total_pages, 2, patches, heads, dim)
+            allocate_pool = torch.empty
+            if attention_backend == "triton":
+                from .rocm_paged_attention import PagedAttention
+
+                self.attention_kernel = PagedAttention(total_pages, self.device)
+                allocate_pool = self.attention_kernel.pool
             if self.offload_kv:
                 try:
                     self.cpu_pool = [
@@ -142,7 +148,7 @@ class PagedKVCache:
                 self.cpu_pool = None
                 self.gpu_buf = None
                 self.pool = [
-                    torch.empty(layer_shape, device=device, dtype=dtype)
+                    allocate_pool(layer_shape, device=device, dtype=dtype)
                     for _ in range(layers)
                 ]
             if attention_backend == "aiter":
@@ -157,10 +163,6 @@ class PagedKVCache:
                 self.attention_kernel = get_kernel(
                     "amd/aiter-flash-attn", revision=_AITER_REVISION
                 )
-            elif attention_backend == "triton":
-                from .rocm_paged_attention import PagedAttention
-
-                self.attention_kernel = PagedAttention(total_pages, self.device)
             elif attention_backend == "flashinfer":
                 import flashinfer
 

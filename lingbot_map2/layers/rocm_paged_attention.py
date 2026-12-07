@@ -19,8 +19,11 @@ def _partition(
     BN: tl.constexpr,
     PART: tl.constexpr,
     GRAPH: tl.constexpr,
+    KV_TOKEN: tl.constexpr,
+    KV_HEAD: tl.constexpr,
 ):
-    qb, head, part = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    # Nearby launches cover adjacent heads in the same query tile and partition.
+    head, qb, part = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     if GRAPH:
         last_len = tl.load(n_pages + 1)
         n_pages = tl.load(n_pages)
@@ -41,9 +44,10 @@ def _partition(
             physical = tl.load(Pages + page)
             limit = tl.where(page == n_pages - 1, last_len, 576)
             base = KV + physical.to(tl.int64) * (2 * 576 * 16 * 64)
-            for tile in range(tl.cdiv(limit, BN)):
+            # A single stage is faster for these 64-token K/V tiles on gfx942.
+            for tile in tl.range(0, tl.cdiv(limit, BN), num_stages=1):
                 row = tile * BN + n
-                address = base + (row[:, None] * 16 + head) * 64 + d[None, :]
+                address = base + row[:, None] * KV_TOKEN + head * KV_HEAD + d[None, :]
                 k = tl.load(address, row[:, None] < limit, 0)
                 logits = tl.dot(q, tl.trans(k)) * 0.18033688011112042
                 logits = tl.where(row[None, :] < limit, logits, float("-inf"))
@@ -100,7 +104,15 @@ def _merge(
 
 @triton.jit
 def _store_packed(
-    K, V, KV, Meta, KS: tl.constexpr, VS: tl.constexpr, BLOCK: tl.constexpr
+    K,
+    V,
+    KV,
+    Meta,
+    KS: tl.constexpr,
+    VS: tl.constexpr,
+    BLOCK: tl.constexpr,
+    KV_TOKEN: tl.constexpr,
+    KV_HEAD: tl.constexpr,
 ):
     idx = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     token, head, channel = idx // 1024, idx // 64 % 16, idx % 64
@@ -108,7 +120,7 @@ def _store_packed(
     special = tl.load(Meta + 3) + token - 576
     page = tl.where(is_patch, tl.load(Meta + 2), special // 576)
     row = tl.where(is_patch, token, special % 576)
-    dst = (page.to(tl.int64) * 1152 + row) * 1024 + idx % 1024
+    dst = page.to(tl.int64) * (1152 * 1024) + row * KV_TOKEN + head * KV_HEAD + channel
     k_idx = head * KS[0] + token * KS[1] + channel * KS[2]
     v_idx = head * VS[0] + token * VS[1] + channel * VS[2]
     k = tl.load(K + k_idx, token < 581, 0)
@@ -130,11 +142,22 @@ class PagedAttention:
         self.maxima = torch.empty(rows, device=device, dtype=torch.float32)
         self.sums = torch.empty_like(self.maxima)
 
+    @staticmethod
+    def pool(shape, *, device, dtype):
+        # Retain [page, K/V, token, head, dim] indexing for both cache writers.
+        # Within a page the tokens for one head are contiguous.
+        return torch.empty_strided(
+            shape,
+            (2 * 576 * 1024, 576 * 1024, 64, 576 * 64, 1),
+            device=device,
+            dtype=dtype,
+        )
+
     def run(self, query, pool, page_ids, page_count, last_len):
         parts = triton.cdiv(page_count, self.part_pages)
         output = torch.empty_like(query)
         q_blocks = triton.cdiv(581, self.block_m)
-        _partition[(q_blocks, 16, parts)](
+        _partition[(16, q_blocks, parts)](
             query,
             pool,
             page_ids,
@@ -147,7 +170,10 @@ class PagedAttention:
             64,
             self.part_pages,
             False,
+            pool.stride(2),
+            pool.stride(3),
             num_warps=4,
+            waves_per_eu=2,
         )
         _merge[(triton.cdiv(581, 16), 16)](
             self.partial,
@@ -174,11 +200,13 @@ class PagedAttention:
             key.stride(),
             value.stride(),
             2048,
+            pool.stride(2),
+            pool.stride(3),
             num_warps=4,
         )
         q_blocks = triton.cdiv(581, self.block_m)
         output = torch.empty_like(query)
-        _partition[(q_blocks, 16, self.max_parts)](
+        _partition[(16, q_blocks, self.max_parts)](
             query,
             pool,
             page_ids,
@@ -191,7 +219,10 @@ class PagedAttention:
             64,
             self.part_pages,
             True,
+            pool.stride(2),
+            pool.stride(3),
             num_warps=4,
+            waves_per_eu=2,
         )
         _merge[(triton.cdiv(581, 16), 16)](
             self.partial,
