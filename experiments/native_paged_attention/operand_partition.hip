@@ -74,7 +74,7 @@ __device__ __forceinline__ void stage_operands(
 
 // Pack V is already in contraction order. Cooperatively move each vector
 // once per workgroup. No transpose or scalar store is needed for a full tile.
-template <int Tile, int Threads>
+template <int Tile, int Threads, bool Full = false>
 __device__ __forceinline__ void stage_packed_operands(
     u16* dst, const u16* k, const u16* packed, int start, int valid, int tid
 ) {
@@ -86,12 +86,12 @@ __device__ __forceinline__ void stage_packed_operands(
             int offset=item*8;
             int row=offset/dim;
             U4 key{}, value{};
-            if (row<valid)
+            if (Full || row<valid)
                 key=*reinterpret_cast<const U4*>(k+start*dim+offset);
             int first=(offset/(4*dim))*4;
-            if (first<valid) {
+            if (Full || first<valid) {
                 value=*reinterpret_cast<const U4*>(packed+start*dim+offset);
-                if (first+4>valid) {
+                if (!Full && first+4>valid) {
                     u32 low=first+2<=valid ? 0xffffffffU : 0x0000ffffU;
                     u32 high=first+2>=valid ? 0U : 0x0000ffffU;
                     value[0]&=low; value[2]&=low;
@@ -268,6 +268,10 @@ __device__ __forceinline__ float operand_exp2(float x) {
 #endif
 }
 
+template <bool IsFull> struct TileBound {
+    static constexpr bool full = IsFull;
+};
+
 using F16 = float __attribute__((ext_vector_type(16)));
 
 __device__ __forceinline__ F16 mfma32(B4 a, B4 b, F16 c) {
@@ -329,13 +333,73 @@ __global__ __launch_bounds__(64 * Waves) void transposed_attention32(
         int length = p == count - 1 ? meta[1] : page_size;
         for (int t = 0; t < length; t += Tile) {
             int limit = min(Tile, length - t);
+            auto process_tile = [&](auto bound) {
+            constexpr bool full = decltype(bound)::full;
             if constexpr (use_lds) {
                 if constexpr (Mode == 8)
-                    stage_packed_operands<Tile,64*Waves>(lds,bank,packed_page,t,limit,tid);
+                    stage_packed_operands<Tile,64*Waves,full>(lds,bank,packed_page,t,limit,tid);
                 else
                     stage_operands<Tile,64*Waves>(lds,bank,t,limit,tid);
                 __syncthreads();
             }
+            auto load_key = [&](int j, int i) {
+                int row = j * 32 + col;
+                    B4 k;
+                    if constexpr (use_lds) k = load4(lds + row * dim + i * 8 + paired * 4);
+                    else if constexpr (Mode == 7)
+                        k = (full || row < limit) ? load4(packed_key + ((i * 2 + paired) * page_size + t + row) * 4) : B4{};
+                    else k = (full || row < limit) ? load4(bank + (t + row) * dim + i * 8 + paired * 4) : B4{};
+                return k;
+            };
+            auto load_value = [&](int d, int j) {
+                int c = d * 32 + col;
+                    B4 v{};
+                    int start = j * 8 + paired * 4;
+                    if constexpr (Mode == 8) {
+                        v = load4(lds + Tile * dim + (start / 4 * dim + c) * 4);
+                    } else if constexpr (use_lds) {
+                        v = load4(lds + Tile * dim + c * Tile + (start ^ ((c & 7) * 4)));
+                    } else if constexpr (Mode >= 6) {
+                        // Packed as [page, head, token_group_of_4, channel, token_in_group].
+                        const u16* src = packed_page + ((t + start) / 4 * dim + c) * 4;
+                        if (full || start + 4 <= limit) {
+                            v = load4(src);
+                        } else if (start < limit) {
+                            #pragma unroll
+                            for (int i = 0; i < 4; ++i)
+                                if (full || start + i < limit) v[i] = src[i];
+                        }
+                    } else if constexpr (Mode == 5) {
+                        // 4x4 transpose in registers: each wave has two independent 32-lane groups.
+                        int row = start + col % 4;
+                        B4 z = (full || row < limit)
+                            ? load4(bank + bank_stride + (t + row) * dim + d * 32 + (col / 4) * 4)
+                            : B4{};
+                        u32 lo = static_cast<u16>(z[0]) | (static_cast<u32>(static_cast<u16>(z[1])) << 16);
+                        u32 hi = static_cast<u16>(z[2]) | (static_cast<u32>(static_cast<u16>(z[3])) << 16);
+                        #pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            int lane = paired * 32 + (col / 4) * 4 + i;
+                            u32 a = __shfl(lo, lane), b = __shfl(hi, lane);
+                            v[i] = ((col & 2) ? b : a) >> ((col & 1) * 16);
+                        }
+                    } else {
+                        #pragma unroll
+                        for (int i = 0; i < 4; ++i)
+                            if (full || start + i < limit)
+                                v[i] = bank[bank_stride + (t + start + i) * dim + c];
+                    }
+                return v;
+            };
+#ifdef MAP2_ATT_PREFETCH_K
+            B4 early_k[groups][8];
+            #pragma unroll
+            for (int j = 0; j < groups; ++j) {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) early_k[j][i] = load_key(j, i);
+            }
+            __builtin_amdgcn_sched_barrier(0);
+#endif
             F16 scores[groups];
 #ifdef MAP2_PV_ENABLE_TREE
             F4 maximum_part{-INFINITY, -INFINITY, -INFINITY, -INFINITY};
@@ -344,7 +408,6 @@ __global__ __launch_bounds__(64 * Waves) void transposed_attention32(
 #endif
             #pragma unroll
             for (int j = 0; j < groups; ++j) {
-                int row = j * 32 + col;
                 F16 result{};
 #ifdef MAP2_PV_QK_ILP
                 F16 secondary{};
@@ -352,10 +415,11 @@ __global__ __launch_bounds__(64 * Waves) void transposed_attention32(
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
                     B4 k;
-                    if constexpr (use_lds) k = load4(lds + row * dim + i * 8 + paired * 4);
-                    else if constexpr (Mode == 7)
-                        k = row < limit ? load4(packed_key + ((i * 2 + paired) * page_size + t + row) * 4) : B4{};
-                    else k = row < limit ? load4(bank + (t + row) * dim + i * 8 + paired * 4) : B4{};
+#ifdef MAP2_ATT_PREFETCH_K
+                    k = early_k[j][i];
+#else
+                    k = load_key(j, i);
+#endif
 #ifdef MAP2_PV_QK_ILP
                     // Independent dependency chains let the compiler overlap consecutive MFMA.
                     if (i & 1)
@@ -372,7 +436,7 @@ __global__ __launch_bounds__(64 * Waves) void transposed_attention32(
                 #pragma unroll
                 for (int i = 0; i < 16; ++i) {
                     int token = j * 32 + 8 * (i / 4) + paired * 4 + i % 4;
-                    result[i] = token < limit ? result[i] * log2_scale : -INFINITY;
+                    result[i] = (full || token < limit) ? result[i] * log2_scale : -INFINITY;
 #ifdef MAP2_PV_ENABLE_TREE
                     maximum_part[i % 4] = fmaxf(maximum_part[i % 4], result[i]);
 #else
@@ -384,6 +448,15 @@ __global__ __launch_bounds__(64 * Waves) void transposed_attention32(
 #ifdef MAP2_PV_ENABLE_TREE
             float maximum = fmaxf(fmaxf(maximum_part[0], maximum_part[1]),
                                   fmaxf(maximum_part[2], maximum_part[3]));
+#endif
+#ifdef MAP2_ATT_PREFETCH_V
+            B4 early_v[2][Tile / 8];
+            #pragma unroll
+            for (int d = 0; d < 2; ++d) {
+                #pragma unroll
+                for (int j = 0; j < Tile / 8; ++j) early_v[d][j] = load_value(d, j);
+            }
+            __builtin_amdgcn_sched_barrier(0);
 #endif
             maximum = fmaxf(prev_max, fmaxf(maximum, __shfl_xor(maximum, 32)));
             float scale = operand_exp2(prev_max - maximum);
@@ -414,50 +487,26 @@ __global__ __launch_bounds__(64 * Waves) void transposed_attention32(
             #pragma unroll
             for (int d = 0; d < 2; ++d) {
                 F16 value = output[d] * scale;
-                int c = d * 32 + col;
                 #pragma unroll
                 for (int j = 0; j < Tile / 8; ++j) {
-                    B4 v{};
-                    int start = j * 8 + paired * 4;
-                    if constexpr (Mode == 8) {
-                        v = load4(lds + Tile * dim + (start / 4 * dim + c) * 4);
-                    } else if constexpr (use_lds) {
-                        v = load4(lds + Tile * dim + c * Tile + (start ^ ((c & 7) * 4)));
-                    } else if constexpr (Mode >= 6) {
-                        // Packed as [page, head, token_group_of_4, channel, token_in_group].
-                        const u16* src = packed_page + ((t + start) / 4 * dim + c) * 4;
-                        if (start + 4 <= limit) {
-                            v = load4(src);
-                        } else if (start < limit) {
-                            #pragma unroll
-                            for (int i = 0; i < 4; ++i)
-                                if (start + i < limit) v[i] = src[i];
-                        }
-                    } else if constexpr (Mode == 5) {
-                        // 4x4 transpose in registers: each wave has two independent 32-lane groups.
-                        int row = start + col % 4;
-                        B4 z = row < limit
-                            ? load4(bank + bank_stride + (t + row) * dim + d * 32 + (col / 4) * 4)
-                            : B4{};
-                        u32 lo = static_cast<u16>(z[0]) | (static_cast<u32>(static_cast<u16>(z[1])) << 16);
-                        u32 hi = static_cast<u16>(z[2]) | (static_cast<u32>(static_cast<u16>(z[3])) << 16);
-                        #pragma unroll
-                        for (int i = 0; i < 4; ++i) {
-                            int lane = paired * 32 + (col / 4) * 4 + i;
-                            u32 a = __shfl(lo, lane), b = __shfl(hi, lane);
-                            v[i] = ((col & 2) ? b : a) >> ((col & 1) * 16);
-                        }
-                    } else {
-                        #pragma unroll
-                        for (int i = 0; i < 4; ++i)
-                            if (start + i < limit)
-                                v[i] = bank[bank_stride + (t + start + i) * dim + c];
-                    }
+                    B4 v;
+#ifdef MAP2_ATT_PREFETCH_V
+                    v = early_v[d][j];
+#else
+                    v = load_value(d, j);
+#endif
                     value = pv_mfma32(v, probability[j], value);
                 }
                 output[d] = value;
             }
             if constexpr (use_lds) __syncthreads();
+            };
+#ifdef MAP2_ATT_FULL_TILE
+            if (limit == Tile) process_tile(TileBound<true>{});
+            else
+#endif
+                process_tile(TileBound<false>{});
+
         }
     }
     int row = ((part * q_blocks + qb) * heads + head) * block_q + tid / 64 * 32 + col;
