@@ -330,6 +330,9 @@ __global__ __launch_bounds__(64 * Waves) void transposed_attention32(
             packed_page = packed_values + offset;
             if constexpr (Mode == 7) packed_key = packed_keys + offset;
         }
+#ifdef MAP2_ATT_TILE_LOOKAHEAD
+        B4 next_key[MAP2_ATT_TILE_LOOKAHEAD];
+#endif
         int length = p == count - 1 ? meta[1] : page_size;
         for (int t = 0; t < length; t += Tile) {
             int limit = min(Tile, length - t);
@@ -418,6 +421,14 @@ __global__ __launch_bounds__(64 * Waves) void transposed_attention32(
 #ifdef MAP2_ATT_PREFETCH_K
                     k = early_k[j][i];
 #else
+#ifdef MAP2_ATT_TILE_LOOKAHEAD
+                    if constexpr (Mode == 6 && full) {
+                        if (t > 0 && j == 0 && i < MAP2_ATT_TILE_LOOKAHEAD)
+                            k = next_key[i];
+                        else
+                            k = load_key(j, i);
+                    } else
+#endif
                     k = load_key(j, i);
 #endif
 #ifdef MAP2_PV_QK_ILP
@@ -458,6 +469,10 @@ __global__ __launch_bounds__(64 * Waves) void transposed_attention32(
             }
             __builtin_amdgcn_sched_barrier(0);
 #endif
+#ifdef MAP2_ATT_FIRST_V
+            B4 first_value = load_value(0, 0);
+            __builtin_amdgcn_sched_barrier(0);
+#endif
             maximum = fmaxf(prev_max, fmaxf(maximum, __shfl_xor(maximum, 32)));
             float scale = operand_exp2(prev_max - maximum);
 #ifdef MAP2_PV_ENABLE_TREE
@@ -484,6 +499,23 @@ __global__ __launch_bounds__(64 * Waves) void transposed_attention32(
 #endif
             prev_sum = prev_sum * scale + (local_sum + __shfl_xor(local_sum, 32));
             prev_max = maximum;
+#ifdef MAP2_ATT_TILE_LOOKAHEAD
+            // A uniform page-local check avoids prefetching into a partial
+            // tail or the next physical page. All waves compute PV while the
+            // first K operands for the next tile are in flight.
+            if constexpr (Mode == 6 && full) {
+                if (t + 2 * Tile <= length) {
+                    #pragma unroll
+                    for (int i=0; i<MAP2_ATT_TILE_LOOKAHEAD; ++i) {
+                        next_key[i] = load4(
+                            bank + (t + Tile + col) * dim + i * 8 + paired * 4
+                        );
+                    }
+                    __builtin_amdgcn_sched_barrier(0);
+                }
+            }
+#endif
+
             #pragma unroll
             for (int d = 0; d < 2; ++d) {
                 F16 value = output[d] * scale;
@@ -493,7 +525,11 @@ __global__ __launch_bounds__(64 * Waves) void transposed_attention32(
 #ifdef MAP2_ATT_PREFETCH_V
                     v = early_v[d][j];
 #else
+#ifdef MAP2_ATT_FIRST_V
+                    v = (d == 0 && j == 0) ? first_value : load_value(d, j);
+#else
                     v = load_value(d, j);
+#endif
 #endif
                     value = pv_mfma32(v, probability[j], value);
                 }
