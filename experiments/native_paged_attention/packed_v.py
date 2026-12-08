@@ -60,14 +60,20 @@ class PackedVAttention(NativePagedAttention):
     def __init__(
         self, capacity, device, *, block_m=128, part_pages=4, tile=64, schedule=6
     ):
-        if schedule not in (6, 7) or block_m not in (64, 128):
-            raise ValueError(
-                "packed cache uses schedule 6 or 7 and a 64 or 128 query block"
-            )
+        if schedule not in (6, 7, 8, 9) or block_m not in (
+            (64, 128, 256) if schedule == 8 else (64, 128)
+        ):
+            raise ValueError("unsupported query block for the packed-cache schedule")
         super().__init__(
             capacity, device, block_m=block_m, part_pages=part_pages, tile=tile
         )
-        self._packed_launch = self._library.paged_partition_packed_v
+        self._packed_launch = (
+            self._library.paged_partition_cooperative_v
+            if schedule == 8
+            else self._library.paged_partition_cooperative_v16
+            if schedule == 9
+            else self._library.paged_partition_packed_v
+        )
         self._packed_launch.argtypes = (
             [ctypes.c_void_p] * 8 + [ctypes.c_int] * 6 + [ctypes.c_void_p] * 2
         )

@@ -72,19 +72,52 @@ __device__ __forceinline__ void stage_operands(
     }
 }
 
+// Pack V is already in contraction order. Cooperatively move each vector
+// once per workgroup. No transpose or scalar store is needed for a full tile.
+template <int Tile, int Threads>
+__device__ __forceinline__ void stage_packed_operands(
+    u16* dst, const u16* k, const u16* packed, int start, int valid, int tid
+) {
+    constexpr int slots = Tile * dim / 8;
+    #pragma unroll
+    for (int i=0; i<(slots+Threads-1)/Threads; ++i) {
+        int item=i*Threads+tid;
+        if (item < slots) {
+            int offset=item*8;
+            int row=offset/dim;
+            U4 key{}, value{};
+            if (row<valid)
+                key=*reinterpret_cast<const U4*>(k+start*dim+offset);
+            int first=(offset/(4*dim))*4;
+            if (first<valid) {
+                value=*reinterpret_cast<const U4*>(packed+start*dim+offset);
+                if (first+4>valid) {
+                    u32 low=first+2<=valid ? 0xffffffffU : 0x0000ffffU;
+                    u32 high=first+2>=valid ? 0U : 0x0000ffffU;
+                    value[0]&=low; value[2]&=low;
+                    value[1]&=high; value[3]&=high;
+                }
+            }
+            *reinterpret_cast<U4*>(dst+offset)=key;
+            *reinterpret_cast<U4*>(dst+Tile*dim+offset)=value;
+        }
+    }
+}
+
 // K Q^T produces exactly the register layout that V^T P consumes.
 // The softmax reduces across the four lane groups and writes no P to LDS.
 template <int QPerWave, int Tile, int Mode, int Waves>
 __global__ __launch_bounds__(64 * Waves) void transposed_attention(
     const u16* query, const u16* pool, const int* pages, const int* meta,
-    float* partial, float* maxima, float* sums, int part_pages, int q_token, int q_head
+    float* partial, float* maxima, float* sums, int part_pages, int q_token, int q_head,
+    const u16* packed_values
 ) {
     constexpr int block_q = Waves * QPerWave;
     constexpr int q_tiles = QPerWave / 16;
     constexpr int kv_tiles = Tile / 16;
     constexpr int total_q_blocks = (queries + block_q - 1) / block_q;
     constexpr int group_size = 64 * Waves;
-    constexpr bool use_lds = Mode == 1;
+    constexpr bool use_lds = Mode == 1 || Mode == 9;
     int h = blockIdx.x, qb = blockIdx.y, part = blockIdx.z;
     int count = meta[0];
     int first = part * part_pages;
@@ -113,12 +146,18 @@ __global__ __launch_bounds__(64 * Waves) void transposed_attention(
     }
 
     for (int p = first; p < end; ++p) {
-        const auto bank = pool + static_cast<int64_t>(pages[p]) * 2 * bank_stride + h * page_size * dim;
+        const int64_t page_offset = static_cast<int64_t>(pages[p]) * bank_stride;
+        const auto bank = pool + 2 * page_offset + h * page_size * dim;
+        const u16* packed_page = nullptr;
+        if constexpr (Mode == 9) packed_page = packed_values + page_offset + h * page_size * dim;
         int length = p == count - 1 ? meta[1] : page_size;
         for (int t = 0; t < length; t += Tile) {
             int limit = min(Tile, length - t);
             if constexpr (use_lds) {
-                stage_operands<Tile, group_size>(lds, bank, t, limit, tid);
+                if constexpr (Mode == 9)
+                    stage_packed_operands<Tile, group_size>(lds, bank, packed_page, t, limit, tid);
+                else
+                    stage_operands<Tile, group_size>(lds, bank, t, limit, tid);
                 __syncthreads();
             }
             B4 keys[kv_tiles][4], values[kv_tiles][4];
@@ -130,8 +169,11 @@ __global__ __launch_bounds__(64 * Waves) void transposed_attention(
                     int channel = d * 16 + col;
                     if constexpr (use_lds) {
                         keys[j][d] = load4(lds + row * dim + d * 16 + group * 4);
-                        values[j][d] = load4(lds + Tile * dim + channel * Tile
-                                                + ((j * 16 + group * 4) ^ ((channel & 7) * 4)));
+                        if constexpr (Mode == 9)
+                            values[j][d] = load4(lds + Tile*dim + ((j*4+group)*dim+channel)*4);
+                        else
+                            values[j][d] = load4(lds + Tile * dim + channel * Tile
+                                                    + ((j * 16 + group * 4) ^ ((channel & 7) * 4)));
                     } else {
                         keys[j][d] = row < limit
                             ? load4(bank + (t + row) * dim + d * 16 + group * 4)
@@ -216,10 +258,31 @@ __global__ __launch_bounds__(64 * Waves) void transposed_attention(
     }
 }
 
+__device__ __forceinline__ float operand_exp2(float x) {
+#ifdef MAP2_PV_NATIVE_EXP
+    float y;
+    asm("v_exp_f32 %0, %1" : "=v"(y) : "v"(x));
+    return y;
+#else
+    return exp2f(x);
+#endif
+}
+
 using F16 = float __attribute__((ext_vector_type(16)));
 
 __device__ __forceinline__ F16 mfma32(B4 a, B4 b, F16 c) {
     return __builtin_amdgcn_mfma_f32_32x32x8bf16_1k(a, b, c, 0, 0, 0);
+}
+
+__device__ __forceinline__ F16 pv_mfma32(B4 a, B4 b, F16 c) {
+#ifdef MAP2_PV_AGPR
+    F16 value;
+    asm("v_mfma_f32_32x32x8_bf16 %0, %1, %2, %3"
+        : "=a"(value) : "v"(a), "v"(b), "a"(c));
+    return value;
+#else
+    return mfma32(a, b, c);
+#endif
 }
 
 // In the 32x32 MFMA result, lane l holds D[8*j+4*(l/32)+i][l%32]
@@ -234,7 +297,7 @@ __global__ __launch_bounds__(64 * Waves) void transposed_attention32(
     constexpr int block_q = Waves * 32;
     constexpr int q_blocks = (queries + block_q - 1) / block_q;
     constexpr int groups = Tile / 32;
-    constexpr bool use_lds = Mode == 4;
+    constexpr bool use_lds = Mode == 4 || Mode == 8;
     int head = blockIdx.x, qb = blockIdx.y, part = blockIdx.z;
     int count = meta[0], first = part * part_pages;
     if (first >= count) return;
@@ -267,15 +330,25 @@ __global__ __launch_bounds__(64 * Waves) void transposed_attention32(
         for (int t = 0; t < length; t += Tile) {
             int limit = min(Tile, length - t);
             if constexpr (use_lds) {
-                stage_operands<Tile, 64 * Waves>(lds, bank, t, limit, tid);
+                if constexpr (Mode == 8)
+                    stage_packed_operands<Tile,64*Waves>(lds,bank,packed_page,t,limit,tid);
+                else
+                    stage_operands<Tile,64*Waves>(lds,bank,t,limit,tid);
                 __syncthreads();
             }
             F16 scores[groups];
+#ifdef MAP2_PV_ENABLE_TREE
+            F4 maximum_part{-INFINITY, -INFINITY, -INFINITY, -INFINITY};
+#else
             float maximum = -INFINITY;
+#endif
             #pragma unroll
             for (int j = 0; j < groups; ++j) {
                 int row = j * 32 + col;
                 F16 result{};
+#ifdef MAP2_PV_QK_ILP
+                F16 secondary{};
+#endif
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
                     B4 k;
@@ -283,29 +356,59 @@ __global__ __launch_bounds__(64 * Waves) void transposed_attention32(
                     else if constexpr (Mode == 7)
                         k = row < limit ? load4(packed_key + ((i * 2 + paired) * page_size + t + row) * 4) : B4{};
                     else k = row < limit ? load4(bank + (t + row) * dim + i * 8 + paired * 4) : B4{};
+#ifdef MAP2_PV_QK_ILP
+                    // Independent dependency chains let the compiler overlap consecutive MFMA.
+                    if (i & 1)
+                        secondary = mfma32(k, q[i], secondary);
+                    else
+                        result = mfma32(k, q[i], result);
+#else
                     result = mfma32(k, q[i], result);
+#endif
                 }
+#ifdef MAP2_PV_QK_ILP
+                result += secondary;
+#endif
                 #pragma unroll
                 for (int i = 0; i < 16; ++i) {
                     int token = j * 32 + 8 * (i / 4) + paired * 4 + i % 4;
                     result[i] = token < limit ? result[i] * log2_scale : -INFINITY;
+#ifdef MAP2_PV_ENABLE_TREE
+                    maximum_part[i % 4] = fmaxf(maximum_part[i % 4], result[i]);
+#else
                     maximum = fmaxf(maximum, result[i]);
+#endif
                 }
                 scores[j] = result;
             }
+#ifdef MAP2_PV_ENABLE_TREE
+            float maximum = fmaxf(fmaxf(maximum_part[0], maximum_part[1]),
+                                  fmaxf(maximum_part[2], maximum_part[3]));
+#endif
             maximum = fmaxf(prev_max, fmaxf(maximum, __shfl_xor(maximum, 32)));
-            float scale = exp2f(prev_max - maximum);
+            float scale = operand_exp2(prev_max - maximum);
+#ifdef MAP2_PV_ENABLE_TREE
+            F4 sum_part{};
+#else
             float local_sum = 0;
+#endif
             B4 probability[Tile / 8];
             #pragma unroll
             for (int j = 0; j < groups; ++j) {
                 #pragma unroll
                 for (int i = 0; i < 16; ++i) {
-                    float x = exp2f(scores[j][i] - maximum);
+                    float x = operand_exp2(scores[j][i] - maximum);
                     probability[j * 4 + i / 4][i % 4] = bf16(x);
+#ifdef MAP2_PV_ENABLE_TREE
+                    sum_part[i % 4] += x;
+#else
                     local_sum += x;
+#endif
                 }
             }
+#ifdef MAP2_PV_ENABLE_TREE
+            float local_sum = (sum_part[0] + sum_part[1]) + (sum_part[2] + sum_part[3]);
+#endif
             prev_sum = prev_sum * scale + (local_sum + __shfl_xor(local_sum, 32));
             prev_max = maximum;
             #pragma unroll
@@ -316,7 +419,9 @@ __global__ __launch_bounds__(64 * Waves) void transposed_attention32(
                 for (int j = 0; j < Tile / 8; ++j) {
                     B4 v{};
                     int start = j * 8 + paired * 4;
-                    if constexpr (use_lds) {
+                    if constexpr (Mode == 8) {
+                        v = load4(lds + Tile * dim + (start / 4 * dim + c) * 4);
+                    } else if constexpr (use_lds) {
                         v = load4(lds + Tile * dim + c * Tile + (start ^ ((c & 7) * 4)));
                     } else if constexpr (Mode >= 6) {
                         // Packed as [page, head, token_group_of_4, channel, token_in_group].
@@ -348,7 +453,7 @@ __global__ __launch_bounds__(64 * Waves) void transposed_attention32(
                             if (start + i < limit)
                                 v[i] = bank[bank_stride + (t + start + i) * dim + c];
                     }
-                    value = mfma32(v, probability[j], value);
+                    value = pv_mfma32(v, probability[j], value);
                 }
                 output[d] = value;
             }
@@ -380,7 +485,7 @@ extern "C" int paged_partition(
 #define LAUNCH(Q,T,S,W) hipLaunchKernelGGL((transposed_attention<Q,T,S,W>), grid, dim3(64*W), 0, \
     static_cast<hipStream_t>(stream), static_cast<const u16*>(q), static_cast<const u16*>(kv), \
     static_cast<const int*>(pages), static_cast<const int*>(meta), static_cast<float*>(partial), \
-    static_cast<float*>(maximum), static_cast<float*>(sums), part_pages, stride_q, stride_h)
+    static_cast<float*>(maximum), static_cast<float*>(sums), part_pages, stride_q, stride_h, nullptr)
 #define LAUNCH32(T,S,W) hipLaunchKernelGGL((transposed_attention32<T,S,W>), grid, dim3(64*W), 0, \
     static_cast<hipStream_t>(stream), static_cast<const u16*>(q), static_cast<const u16*>(kv), \
     static_cast<const int*>(pages), static_cast<const int*>(meta), static_cast<float*>(partial), \
@@ -429,5 +534,49 @@ extern "C" int paged_partition_packed_v(
     else return hipErrorInvalidValue;
 #undef LAUNCH_PACKED
 #undef LAUNCH_IMPL
+    return hipGetLastError();
+}
+
+extern "C" int paged_partition_cooperative_v(
+    const void* q, const void* kv, const void* packed, const void* pages, const void* meta,
+    void* partial, void* maximum, void* sums, int parts, int part_pages,
+    int stride_q, int stride_h, int q_block, int tile, void* stream, const void*
+) {
+    if (part_pages <= 0 || q_block <= 0) return hipErrorInvalidValue;
+    dim3 grid(heads, (queries + q_block - 1) / q_block, parts);
+#define LAUNCH_COOP(T,W) hipLaunchKernelGGL((transposed_attention32<T,8,W>), grid, dim3(64*W), 0, \
+    static_cast<hipStream_t>(stream), static_cast<const u16*>(q), static_cast<const u16*>(kv), \
+    static_cast<const int*>(pages), static_cast<const int*>(meta), static_cast<float*>(partial), \
+    static_cast<float*>(maximum), static_cast<float*>(sums), part_pages, stride_q, stride_h, \
+    static_cast<const u16*>(packed), nullptr)
+    if (q_block == 64 && tile == 32) {LAUNCH_COOP(32,2);}
+    else if (q_block == 64 && tile == 64) {LAUNCH_COOP(64,2);}
+    else if (q_block == 128 && tile == 32) {LAUNCH_COOP(32,4);}
+    else if (q_block == 128 && tile == 64) {LAUNCH_COOP(64,4);}
+    else if (q_block == 256 && tile == 32) {LAUNCH_COOP(32,8);}
+    else if (q_block == 256 && tile == 64) {LAUNCH_COOP(64,8);}
+    else return hipErrorInvalidValue;
+#undef LAUNCH_COOP
+    return hipGetLastError();
+}
+
+extern "C" int paged_partition_cooperative_v16(
+    const void* q, const void* kv, const void* packed, const void* pages, const void* meta,
+    void* partial, void* maximum, void* sums, int parts, int part_pages,
+    int stride_q, int stride_h, int q_block, int tile, void* stream, const void*
+) {
+    if (part_pages <= 0 || q_block <= 0) return hipErrorInvalidValue;
+    dim3 grid(heads, (queries + q_block - 1) / q_block, parts);
+#define LAUNCH_COOP16(Q,T,W) hipLaunchKernelGGL((transposed_attention<Q,T,9,W>),grid,dim3(64*W),0, \
+    static_cast<hipStream_t>(stream), static_cast<const u16*>(q), static_cast<const u16*>(kv), \
+    static_cast<const int*>(pages), static_cast<const int*>(meta), static_cast<float*>(partial), \
+    static_cast<float*>(maximum), static_cast<float*>(sums), part_pages, stride_q, stride_h, \
+    static_cast<const u16*>(packed))
+    if (q_block == 64 && tile == 32) {LAUNCH_COOP16(16,32,4);}
+    else if (q_block == 64 && tile == 64) {LAUNCH_COOP16(16,64,4);}
+    else if (q_block == 128 && tile == 32) {LAUNCH_COOP16(32,32,4);}
+    else if (q_block == 128 && tile == 64) {LAUNCH_COOP16(32,64,4);}
+    else return hipErrorInvalidValue;
+#undef LAUNCH_COOP16
     return hipGetLastError();
 }
