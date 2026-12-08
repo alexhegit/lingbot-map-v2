@@ -15,9 +15,9 @@ def main():
         description=__doc__, allow_abbrev=False, add_help=False
     )
     parser.add_argument("--native-library", required=True, type=Path)
-    parser.add_argument("--native-block-m", choices=(64, 128), type=int, default=64)
+    parser.add_argument("--native-block-m", choices=(32, 64, 128), type=int, default=64)
     parser.add_argument("--native-kv-tile", choices=(32, 64), type=int, default=32)
-    parser.add_argument("--native-schedule", choices=range(6), type=int, default=0)
+    parser.add_argument("--native-schedule", choices=range(8), type=int, default=0)
     args, argv = parser.parse_known_args()
     if "--hip-graph" not in argv:
         parser.error("the prototype runs in the --hip-graph path")
@@ -25,7 +25,13 @@ def main():
         args.native_library.resolve(strict=True)
     )
 
-    class SelectedNativeAttention(NativePagedAttention):
+    backend = NativePagedAttention
+    if args.native_schedule in (6, 7):
+        from .packed_v import PackedVAttention
+
+        backend = PackedVAttention
+
+    class SelectedNativeAttention(backend):
         def __init__(self, capacity, device):
             super().__init__(
                 capacity,
