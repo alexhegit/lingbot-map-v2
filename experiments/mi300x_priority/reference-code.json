@@ -1,0 +1,12 @@
+{
+  "vanilla": {
+    "text_sha256": "3f321e0167c97cdd8c3b0b6967ec8646a2ef7d048b4fa25463f59e480fe2705c",
+    "hsaco_sha256": "9daabf0b0eac4224eea70189b15c397b71b72538ea035b3bb1d91fb57f9bc6f4",
+    "isa_sha256": "9140b6653fcfbbe83e531184a6b65f89af011ddc4f7e045ad6ee497ef2e0fd1f"
+  },
+  "priority": {
+    "text_sha256": "bb437a0a97c85a1af44f1447816f0467c9db381ab8a134f45321ec52486786ec",
+    "hsaco_sha256": "caad6bb274e667563b8030843b96c199e9a5b6b76b55195c9c61f5c06dccb7da",
+    "isa_sha256": "445abcef99b4593aaa56088deec7d6e1373b99af751233ee2121cfc020c35caa"
+  }
+}
